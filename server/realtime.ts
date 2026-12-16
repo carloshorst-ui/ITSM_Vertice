@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import type http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
+import type { UserProfile } from '../src/types/itsm.ts';
 
 export interface PresenceViewer {
   clientId: string;
@@ -12,61 +14,133 @@ export interface PresenceViewer {
 
 interface ConnectedMeta {
   clientId: string;
+  authenticated: boolean;
   userId: string;
   userName: string;
   userRole: string;
+  role: UserProfile['role'];
+  tenantClientId: string | null;
   ticketId: string | null;
 }
+
+export interface RealtimeAuthCallbacks {
+  isAllowedOrigin: (origin: string | undefined, requestHost: string | undefined) => boolean;
+  authenticateUpgrade: (req: http.IncomingMessage) => UserProfile | null;
+  authenticateToken: (token: string) => UserProfile | null;
+  canAccessTicket?: (userId: string, ticketId: string) => boolean;
+}
+
+const AUTH_HANDSHAKE_TIMEOUT_MS = 5000;
 
 export class RealtimeHub {
   private wss: WebSocketServer;
   private clients = new Map<WebSocket, ConnectedMeta>();
+  private authCallbacks?: RealtimeAuthCallbacks;
 
-  constructor(server: http.Server) {
-    this.wss = new WebSocketServer({ server, path: '/ws' });
+  constructor(server: http.Server, authCallbacks?: RealtimeAuthCallbacks) {
+    this.authCallbacks = authCallbacks;
+    this.wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
 
-    this.wss.on('connection', (ws) => {
-      const clientId = `ws-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      this.clients.set(ws, {
-        clientId,
-        userId: 'anonymous',
-        userName: 'Operador',
-        userRole: 'agent',
-        ticketId: null,
-      });
+    this.wss.on('connection', (ws, req) => {
+      if (this.authCallbacks) {
+        const origin = req.headers.origin;
+        const host = req.headers.host;
+        if (origin && !this.authCallbacks.isAllowedOrigin(origin, host)) {
+          ws.close(1008, 'Origem não autorizada');
+          return;
+        }
+      }
 
-      this.sendJson(ws, {
-        type: 'connected',
-        clientId,
-        presenceByTicket: this.getPresenceSnapshot(),
-      });
+      const clientId = `ws-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const cookieUser = this.authCallbacks?.authenticateUpgrade(req) ?? null;
+
+      const meta: ConnectedMeta = cookieUser
+        ? {
+            clientId,
+            authenticated: true,
+            userId: cookieUser.id,
+            userName: cookieUser.name,
+            userRole: cookieUser.jobTitle,
+            role: cookieUser.role,
+            tenantClientId: cookieUser.clientId ?? null,
+            ticketId: null,
+          }
+        : {
+            clientId,
+            authenticated: !this.authCallbacks,
+            userId: 'pending',
+            userName: 'Pendente',
+            userRole: 'requester',
+            role: 'requester',
+            tenantClientId: null,
+            ticketId: null,
+          };
+
+      this.clients.set(ws, meta);
+
+      let authTimer: ReturnType<typeof setTimeout> | null = null;
+      if (meta.authenticated) {
+        this.sendConnectedSnapshot(ws, clientId);
+      } else {
+        authTimer = setTimeout(() => {
+          const current = this.clients.get(ws);
+          if (current && !current.authenticated) {
+            ws.close(4001, 'Sessão WebSocket não autenticada');
+          }
+        }, AUTH_HANDSHAKE_TIMEOUT_MS);
+      }
 
       ws.on('message', (raw) => {
         try {
           const msg = JSON.parse(raw.toString()) as {
             type?: string;
-            userId?: string;
-            userName?: string;
-            userRole?: string;
+            token?: string;
             ticketId?: string | null;
           };
 
-          const meta = this.clients.get(ws);
-          if (!meta) return;
+          const current = this.clients.get(ws);
+          if (!current) return;
 
-          if (msg.type === 'identify') {
-            meta.userId = String(msg.userId || meta.userId).slice(0, 80);
-            meta.userName = String(msg.userName || meta.userName).slice(0, 80);
-            meta.userRole = String(msg.userRole || meta.userRole).slice(0, 40);
+          if (msg.type === 'auth' && typeof msg.token === 'string' && this.authCallbacks) {
+            const verifiedUser = this.authCallbacks.authenticateToken(msg.token);
+            if (!verifiedUser) {
+              ws.close(4001, 'Token de sessão WebSocket inválido');
+              return;
+            }
+            if (authTimer) {
+              clearTimeout(authTimer);
+              authTimer = null;
+            }
+            current.authenticated = true;
+            current.userId = verifiedUser.id;
+            current.userName = verifiedUser.name;
+            current.userRole = verifiedUser.jobTitle;
+            current.role = verifiedUser.role;
+            current.tenantClientId = verifiedUser.clientId ?? null;
+            this.sendConnectedSnapshot(ws, current.clientId);
             this.broadcastPresence();
-          } else if (msg.type === 'presence:join') {
-            meta.userId = String(msg.userId || meta.userId).slice(0, 80);
-            meta.userName = String(msg.userName || meta.userName).slice(0, 80);
-            meta.userRole = String(msg.userRole || meta.userRole).slice(0, 40);
-            meta.ticketId = msg.ticketId ? String(msg.ticketId).slice(0, 80) : null;
+            return;
+          }
+
+          if (!current.authenticated) {
+            return;
+          }
+
+          if (msg.type === 'presence:join') {
+            const cleanTicketId = msg.ticketId
+              ? String(msg.ticketId).trim().slice(0, 80)
+              : null;
+            if (
+              cleanTicketId &&
+              this.authCallbacks?.canAccessTicket &&
+              !this.authCallbacks.canAccessTicket(current.userId, cleanTicketId)
+            ) {
+              return;
+            }
+            current.ticketId = cleanTicketId;
             this.broadcastPresence();
           } else if (msg.type === 'presence:leave') {
-            meta.ticketId = null;
+            current.ticketId = null;
             this.broadcastPresence();
           }
         } catch {
@@ -75,9 +149,24 @@ export class RealtimeHub {
       });
 
       ws.on('close', () => {
+        if (authTimer) {
+          clearTimeout(authTimer);
+          authTimer = null;
+        }
+        const prev = this.clients.get(ws);
         this.clients.delete(ws);
-        this.broadcastPresence();
+        if (prev?.authenticated) {
+          this.broadcastPresence();
+        }
       });
+    });
+  }
+
+  private sendConnectedSnapshot(ws: WebSocket, clientId: string): void {
+    this.sendJson(ws, {
+      type: 'connected',
+      clientId,
+      presenceByTicket: this.getPresenceSnapshot(),
     });
   }
 
@@ -87,11 +176,18 @@ export class RealtimeHub {
     }
   }
 
-  public getPresenceSnapshot(): Record<string, PresenceViewer[]> {
+  public getPresenceSnapshotForUser(userId?: string): Record<string, PresenceViewer[]> {
     const map: Record<string, PresenceViewer[]> = {};
     const nowIso = new Date().toISOString();
     for (const meta of this.clients.values()) {
-      if (!meta.ticketId) continue;
+      if (!meta.authenticated || !meta.ticketId) continue;
+      if (
+        userId &&
+        this.authCallbacks?.canAccessTicket &&
+        !this.authCallbacks.canAccessTicket(userId, meta.ticketId)
+      ) {
+        continue;
+      }
       if (!map[meta.ticketId]) map[meta.ticketId] = [];
       if (!map[meta.ticketId].some((v) => v.userId === meta.userId)) {
         map[meta.ticketId].push({
@@ -107,22 +203,34 @@ export class RealtimeHub {
     return map;
   }
 
+  public getPresenceSnapshot(): Record<string, PresenceViewer[]> {
+    return this.getPresenceSnapshotForUser();
+  }
+
   public getConnectedClientsCount(): number {
-    return this.clients.size;
+    let count = 0;
+    for (const meta of this.clients.values()) {
+      if (meta.authenticated) count += 1;
+    }
+    return count;
   }
 
   public broadcastPresence(): void {
-    this.broadcast({
-      type: 'presence:update',
-      presenceByTicket: this.getPresenceSnapshot(),
-      connectedCount: this.clients.size,
-    });
+    const count = this.getConnectedClientsCount();
+    for (const [ws, meta] of this.clients.entries()) {
+      if (!meta.authenticated || ws.readyState !== WebSocket.OPEN) continue;
+      this.sendJson(ws, {
+        type: 'presence:update',
+        presenceByTicket: this.getPresenceSnapshotForUser(meta.userId),
+        connectedCount: count,
+      });
+    }
   }
 
   public broadcast(payload: Record<string, unknown>): void {
     const serialized = JSON.stringify(payload);
-    for (const ws of this.clients.keys()) {
-      if (ws.readyState === WebSocket.OPEN) {
+    for (const [ws, meta] of this.clients.entries()) {
+      if (meta.authenticated && ws.readyState === WebSocket.OPEN) {
         ws.send(serialized);
       }
     }

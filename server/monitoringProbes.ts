@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import type {
@@ -10,10 +11,16 @@ import type {
 import { buildDefaultMonitoringConfig } from '../src/utils/monitoring.ts';
 import { ingestMonitoringAlertInState } from './domainActions.ts';
 
-const BLOCKED_METADATA_HOSTS = new Set([
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'ip6-localhost',
+  'ip6-loopback',
   '169.254.169.254',
   'metadata.google.internal',
+  'metadata.goog',
   'metadata',
+  'instance-data',
   '100.100.100.200',
 ]);
 
@@ -30,7 +37,106 @@ export interface ProbeRequestInput {
   latencyWarningMs?: number;
 }
 
-export function sanitizeProbeInput(raw: Partial<ProbeRequestInput>): {
+export interface ProbeSecurityOptions {
+  allowPrivateTargets?: boolean;
+}
+
+function parseIpv4ToInt(ip: string): number | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) return null;
+    num = (num << 8) | octet;
+  }
+  return num >>> 0;
+}
+
+function inCidr4(ipInt: number, baseStr: string, prefixLen: number): boolean {
+  const baseInt = parseIpv4ToInt(baseStr);
+  if (baseInt === null) return false;
+  const mask = prefixLen === 0 ? 0 : (~0 << (32 - prefixLen)) >>> 0;
+  return (ipInt & mask) === (baseInt & mask);
+}
+
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  const clean = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!clean) return true;
+
+  if (net.isIPv4(clean)) {
+    const ipInt = parseIpv4ToInt(clean);
+    if (ipInt === null) return true;
+    return (
+      inCidr4(ipInt, '0.0.0.0', 8) || // "This" network
+      inCidr4(ipInt, '10.0.0.0', 8) || // RFC 1918 private
+      inCidr4(ipInt, '100.64.0.0', 10) || // CGNAT / Alibaba metadata
+      inCidr4(ipInt, '127.0.0.0', 8) || // Loopback
+      inCidr4(ipInt, '169.254.0.0', 16) || // Link-local / cloud metadata
+      inCidr4(ipInt, '172.16.0.0', 12) || // RFC 1918 private
+      inCidr4(ipInt, '192.0.0.0', 24) || // IETF protocol assignments
+      inCidr4(ipInt, '192.0.2.0', 24) || // TEST-NET-1
+      inCidr4(ipInt, '192.168.0.0', 16) || // RFC 1918 private
+      inCidr4(ipInt, '198.18.0.0', 15) || // Benchmark testing
+      inCidr4(ipInt, '224.0.0.0', 4) || // Multicast
+      inCidr4(ipInt, '240.0.0.0', 4) // Reserved / broadcast
+    );
+  }
+
+  if (net.isIPv6(clean)) {
+    if (clean === '::' || clean === '::1') return true;
+    if (clean.startsWith('::ffff:')) {
+      const mapped = clean.slice(7);
+      if (net.isIPv4(mapped)) return isPrivateOrReservedIp(mapped);
+      const hexParts = mapped.split(':');
+      if (hexParts.length === 2) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+          const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+          return isPrivateOrReservedIp(ipv4);
+        }
+      }
+      return true;
+    }
+    const firstHex = clean.split(':')[0] || '';
+    const firstWord = parseInt(firstHex.padStart(4, '0'), 16);
+    if (Number.isNaN(firstWord)) return true;
+    if ((firstWord & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local
+    if ((firstWord & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-Local
+    if ((firstWord & 0xff00) === 0xff00) return true; // ff00::/8 Multicast
+    return false;
+  }
+
+  return true;
+}
+
+export function isBlockedTargetHost(
+  host: string,
+  options?: ProbeSecurityOptions
+): boolean {
+  if (options?.allowPrivateTargets) return false;
+  const lower = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!lower) return true;
+  if (
+    BLOCKED_HOSTNAMES.has(lower) ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (net.isIP(lower) !== 0) {
+    return isPrivateOrReservedIp(lower);
+  }
+  return false;
+}
+
+export function sanitizeProbeInput(
+  raw: Partial<ProbeRequestInput>,
+  options?: ProbeSecurityOptions
+): {
   ok: boolean;
   error?: string;
   normalized?: ProbeRequestInput;
@@ -45,24 +151,39 @@ export function sanitizeProbeInput(raw: Partial<ProbeRequestInput>): {
   if (host.startsWith('http://') || host.startsWith('https://')) {
     try {
       const parsed = new URL(host);
+      if (parsed.username || parsed.password) {
+        return { ok: false, error: 'Credenciais embutidas na URL não são permitidas.' };
+      }
       host = parsed.hostname;
     } catch {
       return { ok: false, error: 'Hostname ou URL de destino inválida.' };
     }
   }
-  host = host.split('/')[0].split(':')[0].trim();
+  if (host.includes('@')) {
+    return { ok: false, error: 'Formato de host inválido.' };
+  }
+  host = host.replace(/^\[|\]$/g, '').split('/')[0].trim();
+  const isIpV6Literal = net.isIPv6(host);
+  if (!isIpV6Literal) {
+    host = host.split(':')[0].trim();
+  }
 
-  if (!host || host.length > 253 || !VALID_HOST_REGEX.test(host)) {
+  if (
+    !host ||
+    host.length > 253 ||
+    (!isIpV6Literal && !VALID_HOST_REGEX.test(host))
+  ) {
     return {
       ok: false,
       error: 'Informe um endereço IP ou hostname válido (sem espaços ou caracteres especiais).',
     };
   }
 
-  if (BLOCKED_METADATA_HOSTS.has(host.toLowerCase())) {
+  if (isBlockedTargetHost(host, options)) {
     return {
       ok: false,
-      error: 'Endereço reservado de metadados não é permitido para sondagem.',
+      error:
+        'Endereços loopback, privados (RFC1918), link-local ou de metadados em nuvem são bloqueados pela política anti-SSRF.',
     };
   }
 
@@ -103,8 +224,69 @@ export function sanitizeProbeInput(raw: Partial<ProbeRequestInput>): {
   };
 }
 
-function runTcpSocketProbe(
+async function resolveVerifiedTargetAddress(
   host: string,
+  options?: ProbeSecurityOptions
+): Promise<{ ok: true; address: string; family: 4 | 6 } | { ok: false; code: string; error: string }> {
+  if (isBlockedTargetHost(host, options)) {
+    return {
+      ok: false,
+      code: 'ERR_SSRF_BLOCKED',
+      error: 'Destino bloqueado pela política de segurança de rede (anti-SSRF).',
+    };
+  }
+
+  const ipFamily = net.isIP(host);
+  if (ipFamily === 4 || ipFamily === 6) {
+    if (!options?.allowPrivateTargets && isPrivateOrReservedIp(host)) {
+      return {
+        ok: false,
+        code: 'ERR_SSRF_BLOCKED',
+        error: 'IP privado, loopback ou reservado não permitido para sondagem.',
+      };
+    }
+    return { ok: true, address: host, family: ipFamily };
+  }
+
+  try {
+    const records = await dns.promises.lookup(host, { all: true, verbatim: true });
+    if (!records || records.length === 0) {
+      return {
+        ok: false,
+        code: 'ENOTFOUND',
+        error: `Falha de resolução DNS para ${host}.`,
+      };
+    }
+    if (!options?.allowPrivateTargets) {
+      for (const rec of records) {
+        if (isPrivateOrReservedIp(rec.address)) {
+          return {
+            ok: false,
+            code: 'ERR_SSRF_BLOCKED',
+            error: `Resolução DNS de ${host} aponta para endereço interno/reservado bloqueado.`,
+          };
+        }
+      }
+    }
+    const chosen = records[0];
+    return {
+      ok: true,
+      address: chosen.address,
+      family: chosen.family === 6 ? 6 : 4,
+    };
+  } catch {
+    return {
+      ok: false,
+      code: 'ENOTFOUND',
+      error: `Falha de resolução DNS para ${host}.`,
+    };
+  }
+}
+
+function runTcpSocketProbe(
+  displayHost: string,
+  resolvedIp: string,
+  family: 4 | 6,
   port: number,
   timeoutMs: number,
   latencyWarningMs: number
@@ -130,7 +312,7 @@ function runTcpSocketProbe(
       const latencyMs = Math.max(1, Math.round(performance.now() - started));
       finish({
         probeType: 'tcp',
-        targetHost: host,
+        targetHost: displayHost,
         targetPort: port,
         reachable: true,
         status: latencyMs >= latencyWarningMs ? 'degraded' : 'online',
@@ -142,13 +324,13 @@ function runTcpSocketProbe(
       const latencyMs = Math.max(1, Math.round(performance.now() - started));
       finish({
         probeType: 'tcp',
-        targetHost: host,
+        targetHost: displayHost,
         targetPort: port,
         reachable: false,
         status: 'unreachable',
         latencyMs,
         errorCode: 'ETIMEDOUT',
-        errorMessage: `Timeout após ${timeoutMs} ms aguardando handshake TCP em ${host}:${port}.`,
+        errorMessage: `Timeout após ${timeoutMs} ms aguardando handshake TCP em ${displayHost}:${port}.`,
       });
     });
 
@@ -156,15 +338,15 @@ function runTcpSocketProbe(
       const latencyMs = Math.max(1, Math.round(performance.now() - started));
       const code = err.code || 'ERR_TCP_CONNECT';
       const detailMap: Record<string, string> = {
-        ECONNREFUSED: `Conexão recusada na porta TCP ${port} de ${host}.`,
-        ENOTFOUND: `Falha de resolução DNS para ${host}.`,
-        EHOSTUNREACH: `Rota de rede inacessível até ${host}.`,
+        ECONNREFUSED: `Conexão recusada na porta TCP ${port} de ${displayHost}.`,
+        ENOTFOUND: `Falha de resolução DNS para ${displayHost}.`,
+        EHOSTUNREACH: `Rota de rede inacessível até ${displayHost}.`,
         ENETUNREACH: `Rede de destino inalcançável a partir deste servidor.`,
-        ETIMEDOUT: `Tempo limite esgotado ao conectar em ${host}:${port}.`,
+        ETIMEDOUT: `Tempo limite esgotado ao conectar em ${displayHost}:${port}.`,
       };
       finish({
         probeType: 'tcp',
-        targetHost: host,
+        targetHost: displayHost,
         targetPort: port,
         reachable: false,
         status: 'unreachable',
@@ -175,12 +357,12 @@ function runTcpSocketProbe(
     });
 
     try {
-      socket.connect({ host, port });
+      socket.connect({ host: resolvedIp, family, port });
     } catch (err) {
       const latencyMs = Math.max(1, Math.round(performance.now() - started));
       finish({
         probeType: 'tcp',
-        targetHost: host,
+        targetHost: displayHost,
         targetPort: port,
         reachable: false,
         status: 'unreachable',
@@ -198,14 +380,31 @@ async function runHttpEndpointProbe(
   port: number,
   httpPath: string,
   timeoutMs: number,
-  latencyWarningMs: number
+  latencyWarningMs: number,
+  options?: ProbeSecurityOptions
 ): Promise<Omit<ReachabilityProbeResult, 'id' | 'assetId' | 'assetTag' | 'checkedAt'>> {
   const started = performance.now();
+  const dnsCheck = await resolveVerifiedTargetAddress(host, options);
+  if (!dnsCheck.ok) {
+    return {
+      probeType,
+      targetHost: host,
+      targetPort: port,
+      httpPath,
+      reachable: false,
+      status: 'unreachable',
+      latencyMs: Math.max(1, Math.round(performance.now() - started)),
+      errorCode: dnsCheck.code,
+      errorMessage: dnsCheck.error,
+    };
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const omitPort =
     (probeType === 'http' && port === 80) || (probeType === 'https' && port === 443);
-  const url = `${probeType}://${host}${omitPort ? '' : `:${port}`}${httpPath}`;
+  const formattedHost = net.isIPv6(host) ? `[${host}]` : host;
+  const url = `${probeType}://${formattedHost}${omitPort ? '' : `:${port}`}${httpPath}`;
 
   try {
     const resp = await fetch(url, {
@@ -254,24 +453,49 @@ async function runHttpEndpointProbe(
 }
 
 export async function executeReachabilityProbe(
-  input: ProbeRequestInput
+  input: ProbeRequestInput,
+  options?: ProbeSecurityOptions
 ): Promise<ReachabilityProbeResult> {
   const checkedAt = new Date().toISOString();
   const id = `probe-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const timeoutMs = input.timeoutMs ?? 2500;
   const latencyWarningMs = input.latencyWarningMs ?? 150;
 
-  const outcome =
-    input.probeType === 'tcp'
-      ? await runTcpSocketProbe(input.host, input.port, timeoutMs, latencyWarningMs)
-      : await runHttpEndpointProbe(
-          input.probeType,
-          input.host,
-          input.port,
-          input.httpPath || '/',
-          timeoutMs,
-          latencyWarningMs
-        );
+  let outcome: Omit<ReachabilityProbeResult, 'id' | 'assetId' | 'assetTag' | 'checkedAt'>;
+  if (input.probeType === 'tcp') {
+    const dnsCheck = await resolveVerifiedTargetAddress(input.host, options);
+    if (!dnsCheck.ok) {
+      outcome = {
+        probeType: 'tcp',
+        targetHost: input.host,
+        targetPort: input.port,
+        reachable: false,
+        status: 'unreachable',
+        latencyMs: 1,
+        errorCode: dnsCheck.code,
+        errorMessage: dnsCheck.error,
+      };
+    } else {
+      outcome = await runTcpSocketProbe(
+        input.host,
+        dnsCheck.address,
+        dnsCheck.family,
+        input.port,
+        timeoutMs,
+        latencyWarningMs
+      );
+    }
+  } else {
+    outcome = await runHttpEndpointProbe(
+      input.probeType,
+      input.host,
+      input.port,
+      input.httpPath || '/',
+      timeoutMs,
+      latencyWarningMs,
+      options
+    );
+  }
 
   return {
     id,

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { UserProfile } from '../types/itsm';
+import { sanitizeSafeImageSrc } from '../utils/safeUrl';
 
 interface UserAvatarProps {
   user?: UserProfile | null;
@@ -14,6 +15,7 @@ export function UserAvatar({
 }: UserAvatarProps) {
   const [imgError, setImgError] = useState(false);
   const displayName = user?.name ?? nameFallback;
+  const safeAvatarUrl = sanitizeSafeImageSrc(user?.avatarUrl);
 
   const initials = displayName
     .split(' ')
@@ -31,10 +33,10 @@ export function UserAvatar({
           ? 'w-9 h-9 text-xs'
           : 'w-11 h-11 text-sm';
 
-  if (user?.avatarUrl && !imgError) {
+  if (safeAvatarUrl && !imgError) {
     return (
       <img
-        src={user.avatarUrl}
+        src={safeAvatarUrl}
         alt={displayName}
         referrerPolicy="no-referrer"
         onError={() => setImgError(true)}

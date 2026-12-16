@@ -53,6 +53,7 @@ import { USER_ROLE_LABELS, isMasterRole } from '../utils/rbac';
 import { UserAvatar } from './UserAvatar';
 import { ClientOnboardingModal } from './ClientOnboardingModal';
 import { CompanyInnerAdminPanel } from './CompanyInnerAdminPanel';
+import { CompanyLogoMark, resolveCompanyLogoSrc } from './CompanyLogo';
 
 interface AdminModuleProps {
   onNavigateModule?: (mod: AppModule) => void;
@@ -72,6 +73,7 @@ export function AdminModule({ onNavigateModule }: AdminModuleProps) {
     activeUser,
     passwordStatusByUserId,
     setActiveUserId,
+    setActiveClientFilter,
     setUserPasswordOnServer,
     deleteClientCompany,
     createClientContract,
@@ -746,15 +748,27 @@ export function AdminModule({ onNavigateModule }: AdminModuleProps) {
                             className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer transition-colors"
                           >
                             <td className="py-3 px-4">
-                              <div className="font-semibold text-slate-900 dark:text-slate-100">
-                                {client.name}
-                              </div>
-                              <div className="text-[11px] text-slate-500 font-mono">
-                                {client.code} ·{' '}
-                                {client.companyType === 'filial'
-                                  ? `Filial (${state.clients.find((m) => m.id === client.parentClientId)?.name ?? 'Matriz'})`
-                                  : 'Matriz'}{' '}
-                                · {client.cnpj} · {client.segment}
+                              <div className="flex items-center gap-3 min-w-0">
+                                <CompanyLogoMark
+                                  company={client}
+                                  logoSrc={resolveCompanyLogoSrc(
+                                    client,
+                                    state.clients
+                                  )}
+                                  size="sm"
+                                />
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                    {client.name}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 font-mono truncate">
+                                    {client.code} ·{' '}
+                                    {client.companyType === 'filial'
+                                      ? `Filial (${state.clients.find((m) => m.id === client.parentClientId)?.name ?? 'Matriz'})`
+                                      : 'Matriz'}{' '}
+                                    · {client.cnpj} · {client.segment}
+                                  </div>
+                                </div>
                               </div>
                             </td>
                             <td className="py-3 px-4">
@@ -2875,8 +2889,15 @@ export function AdminModule({ onNavigateModule }: AdminModuleProps) {
         onClose={() => setOnboardingOpen(false)}
         onCreated={(created) => {
           setManagedClientId(created.id);
+          if (created.logoUrl) {
+            setActiveClientFilter(created.id);
+          }
           setFeedbackMsg(
-            `Empresa ${created.code} (${created.name}) criada com contrato, SLAs, catálogo, usuários e equipes.`
+            `Empresa ${created.code} (${created.name}) criada com contrato, SLAs, catálogo, usuários e equipes${
+              created.logoUrl
+                ? ' e logo exibido ao lado do logo do sistema.'
+                : '.'
+            }`
           );
         }}
       />

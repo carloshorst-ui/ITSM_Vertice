@@ -9,6 +9,7 @@ const DATA_DIR = path.resolve(process.env['VERTICE_DATA_DIR'] || 'data');
 const WORKSPACE_FILE = path.join(DATA_DIR, 'workspace.json');
 const AUDIT_FILE = path.join(DATA_DIR, 'audit-trail.ndjson');
 const ATTACHMENTS_DIR = path.join(DATA_DIR, 'attachments');
+const ATTACHMENTS_INDEX_FILE = path.join(ATTACHMENTS_DIR, 'index.json');
 
 export interface AttachmentMetadata {
   id: string;
@@ -18,13 +19,46 @@ export interface AttachmentMetadata {
   sha256Hash: string;
   storedFileName: string;
   uploadedAt: string;
+  uploadedById?: string | null;
+  clientId?: string | null;
 }
 
 const attachmentIndex = new Map<string, AttachmentMetadata>();
+let attachmentIndexLoaded = false;
 
 function ensureDataDirs(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(ATTACHMENTS_DIR, { recursive: true });
+}
+
+function loadAttachmentIndex(): void {
+  if (attachmentIndexLoaded) return;
+  attachmentIndexLoaded = true;
+  ensureDataDirs();
+  try {
+    if (fs.existsSync(ATTACHMENTS_INDEX_FILE)) {
+      const parsed = JSON.parse(
+        fs.readFileSync(ATTACHMENTS_INDEX_FILE, 'utf8')
+      ) as Record<string, AttachmentMetadata>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [id, meta] of Object.entries(parsed)) {
+          if (meta && typeof meta.id === 'string') {
+            attachmentIndex.set(id, meta);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore malformed attachment index
+  }
+}
+
+function persistAttachmentIndex(): void {
+  ensureDataDirs();
+  const obj = Object.fromEntries(attachmentIndex.entries());
+  const tmp = `${ATTACHMENTS_INDEX_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+  fs.renameSync(tmp, ATTACHMENTS_INDEX_FILE);
 }
 
 function hydrateWithDefaults(raw: Partial<ItsmWorkspaceState>): ItsmWorkspaceState {
@@ -107,6 +141,8 @@ function hydrateWithDefaults(raw: Partial<ItsmWorkspaceState>): ItsmWorkspaceSta
           const counterpart = seedClientsById.get(c.id);
           return {
             ...c,
+            logoUrl:
+              c.logoUrl !== undefined ? c.logoUrl : counterpart?.logoUrl,
             companyType: c.companyType ?? counterpart?.companyType ?? 'matriz',
             parentClientId:
               c.parentClientId !== undefined
@@ -199,6 +235,16 @@ function hydrateWithDefaults(raw: Partial<ItsmWorkspaceState>): ItsmWorkspaceSta
     chatOpsConnectors: Array.isArray(raw.chatOpsConnectors)
       ? raw.chatOpsConnectors
       : seed.chatOpsConnectors,
+    supportTierModels:
+      Array.isArray(raw.supportTierModels) && raw.supportTierModels.length > 0
+        ? raw.supportTierModels
+        : seed.supportTierModels,
+    supportTierModelsByClient:
+      raw.supportTierModelsByClient &&
+      typeof raw.supportTierModelsByClient === 'object' &&
+      !Array.isArray(raw.supportTierModelsByClient)
+        ? raw.supportTierModelsByClient
+        : seed.supportTierModelsByClient ?? {},
     notifications: Array.isArray(raw.notifications)
       ? raw.notifications
       : seed.notifications,
@@ -301,30 +347,35 @@ export function readAuditTrailVerification(): {
   };
 }
 
-const ALLOWED_MIME_PREFIXES = [
+const SAFE_ATTACHMENT_MIME_TYPES = new Set([
   'application/pdf',
-  'text/',
+  'text/plain',
+  'text/csv',
   'application/json',
   'image/png',
   'image/jpeg',
   'image/webp',
   'application/octet-stream',
-];
+]);
 
 export function saveAttachmentToDisk(params: {
   fileName: string;
   mimeType: string;
   base64Content: string;
+  uploadedById?: string | null;
+  clientId?: string | null;
 }): AttachmentMetadata {
+  loadAttachmentIndex();
   ensureDataDirs();
-  const safeBaseName = path
-    .basename(params.fileName || 'evidencia.bin')
-    .replace(/[^a-zA-Z0-9._-]/g, '_')
-    .slice(0, 100);
-  const mimeType = ALLOWED_MIME_PREFIXES.some((p) =>
-    params.mimeType.toLowerCase().startsWith(p)
-  )
-    ? params.mimeType
+  const safeBaseName =
+    path
+      .basename(params.fileName || 'evidencia.bin')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/^\.+/, '')
+      .slice(0, 100) || 'evidencia.bin';
+  const normalizedMime = params.mimeType.split(';')[0]?.trim().toLowerCase() || '';
+  const mimeType = SAFE_ATTACHMENT_MIME_TYPES.has(normalizedMime)
+    ? normalizedMime
     : 'application/octet-stream';
 
   const cleanBase64 = params.base64Content.includes(',')
@@ -352,8 +403,11 @@ export function saveAttachmentToDisk(params: {
     sha256Hash,
     storedFileName,
     uploadedAt: new Date().toISOString(),
+    uploadedById: params.uploadedById ?? null,
+    clientId: params.clientId ?? null,
   };
   attachmentIndex.set(id, meta);
+  persistAttachmentIndex();
   return meta;
 }
 
@@ -361,6 +415,7 @@ export function getAttachmentFromDisk(attachmentId: string): {
   meta: AttachmentMetadata;
   filePath: string;
 } | null {
+  loadAttachmentIndex();
   const cleanId = attachmentId.replace(/[^a-zA-Z0-9_-]/g, '');
   const meta = attachmentIndex.get(cleanId);
   if (!meta) return null;

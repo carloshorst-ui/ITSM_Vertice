@@ -18,6 +18,7 @@ import {
   computeSlaDates,
   GOVERNANCE_STATUS_LABELS,
 } from '../src/utils/itil.ts';
+import { resolveCompanyScopeIds } from '../src/utils/rbac.ts';
 
 export function ingestInboundEmailIntoState(
   state: ItsmWorkspaceState,
@@ -155,6 +156,24 @@ export function processChatOpsCommandInState(
           message: 'Solicitantes não possuem alçada para votar aprovações CAB via ChatOps.',
         };
       }
+      const actorScopeIds = resolveCompanyScopeIds(actor, state.clients);
+      if (actorScopeIds !== null) {
+        const scopeSet = new Set(actorScopeIds);
+        const scopedAssetIds = new Set(
+          state.assets
+            .filter((a) => Boolean(a.clientId) && scopeSet.has(a.clientId as string))
+            .map((a) => a.id)
+        );
+        const changeInScope =
+          change.affectedAssetIds.length > 0 &&
+          change.affectedAssetIds.some((aid) => scopedAssetIds.has(aid));
+        if (!changeInScope) {
+          return {
+            ok: false,
+            message: `Mudança ${change.code} pertence a outra empresa fora do seu escopo.`,
+          };
+        }
+      }
       const nextApprovals = change.cabApprovals.some((a) => a.memberId === actor.id)
         ? change.cabApprovals.map((a) =>
             a.memberId === actor.id
@@ -236,6 +255,13 @@ export function processChatOpsCommandInState(
       (p) => p.code.toUpperCase() === targetCode
     );
     if (proc) {
+      const actorScopeIds = resolveCompanyScopeIds(actor, state.clients);
+      if (actorScopeIds !== null && !actorScopeIds.includes(proc.clientId)) {
+        return {
+          ok: false,
+          message: `Processo ${proc.code} fora do escopo da sua empresa.`,
+        };
+      }
       const pendingApproval =
         proc.approvals.find((a) => a.decision === 'pending') ?? proc.approvals[0];
       if (!pendingApproval) {

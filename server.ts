@@ -24,6 +24,9 @@ import {
   destroyAppSession,
   getAuthenticatedUser,
   requireAuthenticatedUser,
+  resolveAppSessionFromUpgradeReq,
+  resolveSessionByRawToken,
+  revokeUserSessions,
   setAppSessionCookie,
 } from './server/authRbac.ts';
 import {
@@ -63,6 +66,7 @@ import {
 import { RealtimeHub } from './server/realtime.ts';
 import { createInitialSeedState } from './src/data/seedData.ts';
 import {
+  buildDefaultMonitoringConfig,
   generateCollectorManifest,
   type CollectorManifestFormat,
 } from './src/utils/monitoring.ts';
@@ -87,22 +91,28 @@ function getTenantId(): string {
   return /^[a-zA-Z0-9._-]+$/.test(raw) ? raw : 'common';
 }
 
-function isAuthorizedBrowserOrWebhook(req: express.Request): boolean {
-  if (isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) return true;
+function hasValidWebhookKey(req: express.Request): boolean {
   const configuredSecret = process.env['VERTICE_WEBHOOK_SECRET']?.trim();
   const incomingKey = req.headers['x-vertice-webhook-key'];
-  if (
-    configuredSecret &&
-    typeof incomingKey === 'string' &&
-    incomingKey === configuredSecret
-  ) {
-    return true;
-  }
-  return !req.headers.origin;
+  if (!configuredSecret || typeof incomingKey !== 'string') return false;
+  const expectedBuf = Buffer.from(configuredSecret, 'utf8');
+  const incomingBuf = Buffer.from(incomingKey.trim(), 'utf8');
+  if (expectedBuf.length !== incomingBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, incomingBuf);
+}
+
+function isAllowedBrowserOrigin(req: express.Request): boolean {
+  return isAllowedRequestOrigin(req.headers.origin, req.get('host'));
 }
 
 const app = express();
 app.set('trust proxy', 1);
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 app.use(express.json({ limit: '4mb' }));
 app.use(cookieParser());
 
@@ -322,7 +332,7 @@ app.get('/api/microsoft/auth/status', (req, res) => {
 });
 
 app.post('/api/microsoft/auth/logout', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -333,7 +343,7 @@ app.post('/api/microsoft/auth/logout', (req, res) => {
 });
 
 app.post('/api/microsoft/send-alert', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -464,7 +474,7 @@ app.get('/api/auth/session', (req, res) => {
       authenticated: false,
       masterSetupRequired,
       geminiConfigured: isGeminiConfigured(),
-      connectedSockets: realtimeHub?.getConnectedClientsCount() ?? 0,
+      connectedSockets: 0,
     });
     return;
   }
@@ -482,7 +492,7 @@ app.get('/api/auth/session', (req, res) => {
 });
 
 app.post('/api/auth/bootstrap-master', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -519,7 +529,7 @@ app.post('/api/auth/bootstrap-master', (req, res) => {
 });
 
 app.post('/api/auth/login', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -547,7 +557,7 @@ app.post('/api/auth/login', (req, res) => {
 });
 
 app.post('/api/auth/switch-user', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -583,7 +593,7 @@ app.post('/api/auth/switch-user', (req, res) => {
 });
 
 app.post('/api/auth/users/:id/password', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -643,6 +653,7 @@ app.post('/api/auth/users/:id/password', (req, res) => {
 
   try {
     setUserPassword(target.id, newPassword);
+    revokeUserSessions(target.id, isSelf ? auth.session.sessionId : undefined);
     res.json({
       ok: true,
       userId: target.id,
@@ -656,7 +667,7 @@ app.post('/api/auth/users/:id/password', (req, res) => {
 });
 
 app.post('/api/auth/logout', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -674,14 +685,14 @@ app.get('/api/workspace', (req, res) => {
   res.json({
     state: scopedState,
     revision: getWorkspaceRevision(),
-    presenceByTicket: realtimeHub?.getPresenceSnapshot() ?? {},
+    presenceByTicket: realtimeHub?.getPresenceSnapshotForUser(auth.user.id) ?? {},
     geminiConfigured: isGeminiConfigured(),
     passwordStatusByUserId: buildScopedPasswordMap(auth.user, fullState),
   });
 });
 
 app.put('/api/workspace', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -722,7 +733,7 @@ app.put('/api/workspace', (req, res) => {
 });
 
 app.post('/api/workspace/reset', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -747,9 +758,9 @@ app.post('/api/workspace/reset', (req, res) => {
   res.json({ ok: true, state: fresh, revision });
 });
 
-// Upload & download real de evidências em disco com SHA-256
+// Upload & download real de evidências em disco com SHA-256 e isolamento de tenant
 app.post('/api/attachments', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -762,15 +773,29 @@ app.post('/api/attachments', (req, res) => {
       fileName?: string;
       mimeType?: string;
       base64Content?: string;
+      clientId?: string | null;
     };
     if (!body.base64Content) {
       res.status(400).json({ error: 'Conteúdo do arquivo ausente.' });
       return;
     }
+    const scopeIds = resolveCompanyScopeIds(auth.user, ws.clients);
+    let scopedClientId: string | null = auth.user.clientId ?? null;
+    if (typeof body.clientId === 'string' && body.clientId.trim()) {
+      const candidate = body.clientId.trim();
+      if (scopeIds === null || scopeIds.includes(candidate)) {
+        scopedClientId = candidate;
+      } else {
+        res.status(403).json({ error: 'Empresa do anexo fora do escopo autorizado.' });
+        return;
+      }
+    }
     const meta = saveAttachmentToDisk({
       fileName: body.fileName || 'evidencia.bin',
       mimeType: body.mimeType || 'application/octet-stream',
       base64Content: body.base64Content,
+      uploadedById: auth.user.id,
+      clientId: scopedClientId,
     });
     res.status(201).json({
       ok: true,
@@ -794,6 +819,21 @@ app.get('/api/attachments/:id', (req, res) => {
     res.status(404).json({ error: 'Anexo não encontrado no armazenamento.' });
     return;
   }
+
+  const scopeIds = resolveCompanyScopeIds(auth.user, ws.clients);
+  if (scopeIds !== null) {
+    const isOwner = found.meta.uploadedById === auth.user.id;
+    const isSameTenant =
+      Boolean(found.meta.clientId) &&
+      scopeIds.includes(found.meta.clientId as string);
+    if (!isOwner && !isSameTenant) {
+      res.status(403).json({ error: 'Anexo fora do escopo da sua empresa.' });
+      return;
+    }
+  }
+
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('Content-Type', found.meta.mimeType);
   res.setHeader(
     'Content-Disposition',
@@ -817,7 +857,7 @@ app.get('/api/audit/verify', (req, res) => {
 
 // Endpoints dedicados de Governança com RBAC e SoD no servidor
 app.post('/api/governance/:id/vote', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -868,7 +908,7 @@ app.post('/api/governance/:id/vote', (req, res) => {
 });
 
 app.post('/api/governance/:id/transition', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -922,10 +962,26 @@ app.post('/api/governance/:id/transition', (req, res) => {
 // PILAR 2 & 4: OMNICHANNEL (INBOUND E-MAIL / CHATOPS) & MONITORAÇÃO ITOM
 // ============================================================================
 app.post('/api/inbound/email', (req, res) => {
-  if (!isAuthorizedBrowserOrWebhook(req)) {
+  const isWebhook = hasValidWebhookKey(req);
+  if (!isWebhook && req.headers.origin && !isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem ou chave webhook não autorizada.' });
     return;
   }
+
+  const state = loadWorkspaceState();
+  const { user } = getAuthenticatedUser(req, state);
+  if (!isWebhook && !user) {
+    res.status(401).json({ error: 'Autenticação ou chave webhook obrigatória.' });
+    return;
+  }
+  if (user) {
+    const roleCheck = assertRole(user, ['master', 'admin', 'agent']);
+    if (!roleCheck.ok) {
+      res.status(403).json({ error: roleCheck.error });
+      return;
+    }
+  }
+
   const body = req.body as {
     fromEmail?: string;
     subject?: string;
@@ -936,35 +992,49 @@ app.post('/api/inbound/email', (req, res) => {
     res.status(400).json({ error: 'Informe fromEmail e subject.' });
     return;
   }
-  const state = loadWorkspaceState();
+
   const { nextState, ticket, notification } = ingestInboundEmailIntoState(state, {
     fromEmail: body.fromEmail,
     subject: body.subject,
     body: body.body || body.subject,
     messageId: body.messageId,
   });
+
+  if (user) {
+    const scopeIds = resolveCompanyScopeIds(user, state.clients);
+    if (scopeIds !== null && !scopeIds.includes(ticket.clientId)) {
+      res.status(403).json({
+        error: 'Remetente pertence a outra empresa fora do seu escopo.',
+      });
+      return;
+    }
+  }
+
   const revision = saveWorkspaceState(nextState);
   realtimeHub?.broadcast({
     type: 'workspace:updated',
     revision,
-    notification,
     summary: `E-mail convertido em ${ticket.code}`,
   });
-  res.status(201).json({ ok: true, ticket, notification, state: nextState, revision });
+  res.status(201).json({
+    ok: true,
+    ticket,
+    notification,
+    ...(user ? { state: scopeWorkspaceForUser(nextState, user) } : {}),
+    revision,
+  });
 });
 
 app.post('/api/chatops/webhook', (req, res) => {
-  if (!isAuthorizedBrowserOrWebhook(req)) {
+  const isWebhook = hasValidWebhookKey(req);
+  if (!isWebhook && req.headers.origin && !isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem ou chave webhook não autorizada.' });
     return;
   }
   const state = loadWorkspaceState();
   const { user } = getAuthenticatedUser(req, state);
-  const incomingKey = req.headers['x-vertice-webhook-key'];
-  const configuredSecret = process.env['VERTICE_WEBHOOK_SECRET']?.trim();
-  const isWebhook = Boolean(configuredSecret && incomingKey === configuredSecret);
   if (!user && !isWebhook) {
-    res.status(401).json({ error: 'Autenticação obrigatória.' });
+    res.status(401).json({ error: 'Autenticação ou chave webhook obrigatória.' });
     return;
   }
 
@@ -974,10 +1044,30 @@ app.post('/api/chatops/webhook', (req, res) => {
     command?: string;
     actorId?: string;
   };
-  const actor =
-    (isWebhook || user?.role === 'master') && body.actorId
-      ? state.users.find((u) => u.id === body.actorId) ?? user ?? state.users[0]
-      : user ?? state.users[0];
+
+  let actor: UserProfile | undefined;
+  if (user) {
+    actor =
+      user.role === 'master' && body.actorId
+        ? state.users.find((u) => u.id === body.actorId) ?? user
+        : user;
+  } else if (isWebhook) {
+    if (!body.actorId) {
+      res.status(400).json({ error: 'Informe actorId válido para execução via webhook.' });
+      return;
+    }
+    actor = state.users.find((u) => u.id === body.actorId);
+    if (!actor) {
+      res.status(400).json({ error: 'actorId informado não encontrado no diretório.' });
+      return;
+    }
+  }
+
+  if (!actor) {
+    res.status(401).json({ error: 'Ator não autenticado.' });
+    return;
+  }
+
   if (!body.command) {
     res.status(400).json({ error: 'Comando ChatOps vazio.' });
     return;
@@ -995,32 +1085,37 @@ app.post('/api/chatops/webhook', (req, res) => {
   realtimeHub?.broadcast({
     type: 'workspace:updated',
     revision,
-    notification: result.notification,
     summary: result.message,
   });
   res.json({
     ok: true,
     message: result.message,
     notification: result.notification,
-    state: user ? scopeWorkspaceForUser(result.nextState, user) : result.nextState,
+    ...(user ? { state: scopeWorkspaceForUser(result.nextState, user) } : {}),
     revision,
   });
 });
 
 app.post('/api/monitoring/ingest', (req, res) => {
-  if (!isAuthorizedBrowserOrWebhook(req)) {
+  const isWebhook = hasValidWebhookKey(req);
+  if (!isWebhook && req.headers.origin && !isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem ou chave webhook não autorizada.' });
     return;
   }
   const state = loadWorkspaceState();
   const { user } = getAuthenticatedUser(req, state);
-  const incomingKey = req.headers['x-vertice-webhook-key'];
-  const configuredSecret = process.env['VERTICE_WEBHOOK_SECRET']?.trim();
-  const isWebhook = Boolean(configuredSecret && incomingKey === configuredSecret);
   if (!user && !isWebhook) {
-    res.status(401).json({ error: 'Autenticação obrigatória.' });
+    res.status(401).json({ error: 'Autenticação ou chave webhook obrigatória.' });
     return;
   }
+  if (user) {
+    const roleCheck = assertRole(user, ['master', 'admin', 'agent']);
+    if (!roleCheck.ok) {
+      res.status(403).json({ error: roleCheck.error });
+      return;
+    }
+  }
+
   const body = req.body as {
     source?: MonitoringEvent['source'];
     assetIdOrTag?: string;
@@ -1036,6 +1131,25 @@ app.post('/api/monitoring/ingest', (req, res) => {
     res.status(400).json({ error: 'Informe assetIdOrTag e metricName.' });
     return;
   }
+
+  if (user) {
+    const scopeIds = resolveCompanyScopeIds(user, state.clients);
+    if (scopeIds !== null) {
+      const targetAsset = state.assets.find(
+        (a) =>
+          a.id === body.assetIdOrTag ||
+          a.tag.toLowerCase() === body.assetIdOrTag!.toLowerCase()
+      );
+      if (
+        targetAsset &&
+        (!targetAsset.clientId || !scopeIds.includes(targetAsset.clientId))
+      ) {
+        res.status(403).json({ error: 'Ativo fora do escopo da sua empresa.' });
+        return;
+      }
+    }
+  }
+
   const result = ingestMonitoringAlertInState(state, {
     source: body.source || 'Prometheus',
     assetIdOrTag: body.assetIdOrTag,
@@ -1057,8 +1171,6 @@ app.post('/api/monitoring/ingest', (req, res) => {
   realtimeHub?.broadcast({
     type: 'workspace:updated',
     revision,
-    notification: result.notification,
-    telemetryEvent: result.event,
     summary: `Telemetria ${result.event?.source} em ${result.event?.assetTag}`,
   });
   res.status(201).json({
@@ -1066,19 +1178,25 @@ app.post('/api/monitoring/ingest', (req, res) => {
     event: result.event,
     createdTicket: result.createdTicket,
     notification: result.notification,
-    state: user ? scopeWorkspaceForUser(result.nextState, user) : result.nextState,
+    ...(user ? { state: scopeWorkspaceForUser(result.nextState, user) } : {}),
     revision,
   });
 });
 
 app.post('/api/monitoring/probe', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada.' });
     return;
   }
   const state = loadWorkspaceState();
   const auth = requireAuthenticatedUser(req, res, state);
   if (!auth) return;
+
+  const roleCheck = assertRole(auth.user, ['master', 'admin', 'agent']);
+  if (!roleCheck.ok) {
+    res.status(403).json({ error: roleCheck.error });
+    return;
+  }
 
   const body = (req.body || {}) as {
     assetId?: string;
@@ -1091,29 +1209,50 @@ app.post('/api/monitoring/probe', async (req, res) => {
     autoCreateIncident?: boolean;
   };
 
-  const targetAsset = body.assetId
-    ? state.assets.find((a) => a.id === body.assetId)
-    : undefined;
-
-  const scopeIds = resolveCompanyScopeIds(auth.user, state.clients);
-  if (
-    targetAsset &&
-    scopeIds !== null &&
-    (!targetAsset.clientId || !scopeIds.includes(targetAsset.clientId))
-  ) {
-    res.status(403).json({ error: 'Ativo fora do escopo da sua empresa.' });
-    return;
+  let targetAsset = undefined;
+  if (body.assetId) {
+    targetAsset = state.assets.find((a) => a.id === body.assetId);
+    if (!targetAsset) {
+      res.status(404).json({ error: 'Ativo CMDB não encontrado.' });
+      return;
+    }
+    const scopeIds = resolveCompanyScopeIds(auth.user, state.clients);
+    if (
+      scopeIds !== null &&
+      (!targetAsset.clientId || !scopeIds.includes(targetAsset.clientId))
+    ) {
+      res.status(403).json({ error: 'Ativo fora do escopo da sua empresa.' });
+      return;
+    }
   }
 
+  const assetCfg = targetAsset
+    ? targetAsset.monitoringConfig ?? buildDefaultMonitoringConfig(targetAsset)
+    : null;
+  const allowCustomTargetOverride = !targetAsset || auth.user.role === 'master';
+
   const sanitized = sanitizeProbeInput({
-    assetId: targetAsset?.id ?? body.assetId,
+    assetId: targetAsset?.id,
     assetTag: targetAsset?.tag,
-    probeType: body.probeType ?? targetAsset?.monitoringConfig?.probeType ?? 'tcp',
-    host: body.host ?? targetAsset?.monitoringConfig?.targetHost ?? targetAsset?.ipOrEndpoint ?? '',
-    port: body.port ?? targetAsset?.monitoringConfig?.targetPort ?? 443,
-    httpPath: body.httpPath ?? targetAsset?.monitoringConfig?.httpPath ?? '/',
+    probeType:
+      (allowCustomTargetOverride ? body.probeType : undefined) ??
+      assetCfg?.probeType ??
+      'tcp',
+    host:
+      (allowCustomTargetOverride ? body.host : undefined) ??
+      assetCfg?.targetHost ??
+      targetAsset?.ipOrEndpoint ??
+      '',
+    port:
+      (allowCustomTargetOverride ? body.port : undefined) ??
+      assetCfg?.targetPort ??
+      443,
+    httpPath:
+      (allowCustomTargetOverride ? body.httpPath : undefined) ??
+      assetCfg?.httpPath ??
+      '/',
     timeoutMs: body.timeoutMs ?? 2500,
-    latencyWarningMs: targetAsset?.monitoringConfig?.thresholds?.latencyWarningMs ?? 150,
+    latencyWarningMs: assetCfg?.thresholds?.latencyWarningMs ?? 150,
   });
 
   if (!sanitized.ok || !sanitized.normalized) {
@@ -1123,7 +1262,7 @@ app.post('/api/monitoring/probe', async (req, res) => {
 
   const result = await executeReachabilityProbe(sanitized.normalized);
 
-  if (body.persist !== false && targetAsset && auth.user.role !== 'requester') {
+  if (body.persist !== false && targetAsset) {
     const applied = applyProbeResultsToWorkspace(state, [result], {
       autoCreateIncidentOnUnreachable: Boolean(body.autoCreateIncident),
     });
@@ -1148,7 +1287,7 @@ app.post('/api/monitoring/probe', async (req, res) => {
 });
 
 app.post('/api/monitoring/probe-batch', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada.' });
     return;
   }
@@ -1259,8 +1398,13 @@ app.get('/api/monitoring/manifest/:assetId', (req, res) => {
     : 'prometheus';
   const manifest = generateCollectorManifest(asset, format);
   if (req.query['download'] === '1') {
+    const safeFileName = path
+      .basename(manifest.fileName || 'collector.txt')
+      .replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${manifest.fileName}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
     res.send(manifest.content);
     return;
   }
@@ -1271,7 +1415,7 @@ app.get('/api/monitoring/manifest/:assetId', (req, res) => {
 // PILAR 3: AIOPS COPILOT (@google/genai NO SERVIDOR)
 // ============================================================================
 app.post('/api/ai/triage', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -1318,7 +1462,7 @@ app.post('/api/ai/triage', async (req, res) => {
 });
 
 app.post('/api/ai/ticket-copilot', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin, req.get('x-forwarded-host') || req.get('host'))) {
+  if (!isAllowedBrowserOrigin(req)) {
     res.status(403).json({ error: 'Origem não autorizada' });
     return;
   }
@@ -1369,7 +1513,30 @@ app.post('/api/ai/ticket-copilot', async (req, res) => {
 async function startServer() {
   const port = Number(process.env['PORT'] || 3000);
   const httpServer = http.createServer(app);
-  realtimeHub = new RealtimeHub(httpServer);
+  realtimeHub = new RealtimeHub(httpServer, {
+    isAllowedOrigin: isAllowedRequestOrigin,
+    authenticateUpgrade: (req) => {
+      const session = resolveAppSessionFromUpgradeReq(req);
+      if (!session) return null;
+      const wsState = loadWorkspaceState();
+      return wsState.users.find((u) => u.id === session.userId) ?? null;
+    },
+    authenticateToken: (token) => {
+      const session = resolveSessionByRawToken(token);
+      if (!session) return null;
+      const wsState = loadWorkspaceState();
+      return wsState.users.find((u) => u.id === session.userId) ?? null;
+    },
+    canAccessTicket: (userId, ticketId) => {
+      const wsState = loadWorkspaceState();
+      const user = wsState.users.find((u) => u.id === userId);
+      const ticket = wsState.tickets.find((t) => t.id === ticketId);
+      if (!user || !ticket) return false;
+      const scopeIds = resolveCompanyScopeIds(user, wsState.clients);
+      if (scopeIds === null) return true;
+      return scopeIds.includes(ticket.clientId) || ticket.requesterId === user.id;
+    },
+  });
 
   if (process.env['NODE_ENV'] !== 'production') {
     const vite = await createViteServer({

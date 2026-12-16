@@ -7,8 +7,17 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { createInitialSeedState } from '../data/seedData';
-import { authFetch, clearAuthToken, setAuthToken } from '../utils/authToken';
+import {
+  createDefaultSupportTierModels,
+  createInitialSeedState,
+} from '../data/seedData';
+import {
+  authFetch,
+  clearAuthToken,
+  getAuthToken,
+  setAuthToken,
+} from '../utils/authToken';
+import { getAccessibleClients } from '../utils/rbac';
 import type {
   AccessReviewItem,
   AppNotification,
@@ -53,6 +62,7 @@ import type {
   SslCertificateRecord,
   StatusServiceComponent,
   SupportGroup,
+  SupportTierModel,
   Ticket,
   TicketChannel,
   TicketStatus,
@@ -112,6 +122,7 @@ interface CreateClientInput {
   legalName: string;
   cnpj: string;
   segment: string;
+  logoUrl?: string;
   companyType?: CompanyBranchType;
   parentClientId?: string | null;
   serviceTier: ServiceTierLevel;
@@ -436,6 +447,11 @@ interface ItsmContextValue {
     status: StatusServiceComponent['status']
   ) => void;
   toggleChatOpsConnector: (connectorId: string) => void;
+  saveSupportTierModels: (
+    tiers: SupportTierModel[],
+    targetClientId?: string | 'global'
+  ) => boolean;
+  resetSupportTierModels: (targetClientId?: string | 'global') => boolean;
   markNotificationRead: (notificationId: string) => void;
   markAllNotificationsRead: () => void;
   uploadEvidenceFileToServer: (file: File) => Promise<{
@@ -668,30 +684,22 @@ export function ItsmProvider({ children }: { children: React.ReactNode }) {
 
       socket.onopen = () => {
         setWsConnected(true);
-        const currentUser =
-          stateRef.current.users.find(
-            (u) => u.id === stateRef.current.activeUserId
-          ) ?? stateRef.current.users[0];
-        if (currentUser) {
+        const token = getAuthToken();
+        if (token) {
           socket.send(
             JSON.stringify({
-              type: 'identify',
-              userId: currentUser.id,
-              userName: currentUser.name,
-              userRole: currentUser.jobTitle,
+              type: 'auth',
+              token,
             })
           );
-          if (currentPresenceTicketRef.current) {
-            socket.send(
-              JSON.stringify({
-                type: 'presence:join',
-                userId: currentUser.id,
-                userName: currentUser.name,
-                userRole: currentUser.jobTitle,
-                ticketId: currentPresenceTicketRef.current,
-              })
-            );
-          }
+        }
+        if (currentPresenceTicketRef.current) {
+          socket.send(
+            JSON.stringify({
+              type: 'presence:join',
+              ticketId: currentPresenceTicketRef.current,
+            })
+          );
         }
       };
 
@@ -739,27 +747,21 @@ export function ItsmProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authStatus, hydrateScopedWorkspace]);
 
-  const sendTicketPresence = useCallback(
-    (ticketId: string | null) => {
-      currentPresenceTicketRef.current = ticketId;
-      const socket = wsRef.current;
-      if (!socket || socket.readyState !== WebSocket.OPEN) return;
-      if (ticketId) {
-        socket.send(
-          JSON.stringify({
-            type: 'presence:join',
-            userId: activeUser.id,
-            userName: activeUser.name,
-            userRole: activeUser.jobTitle,
-            ticketId,
-          })
-        );
-      } else {
-        socket.send(JSON.stringify({ type: 'presence:leave' }));
-      }
-    },
-    [activeUser.id, activeUser.name, activeUser.jobTitle]
-  );
+  const sendTicketPresence = useCallback((ticketId: string | null) => {
+    currentPresenceTicketRef.current = ticketId;
+    const socket = wsRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (ticketId) {
+      socket.send(
+        JSON.stringify({
+          type: 'presence:join',
+          ticketId,
+        })
+      );
+    } else {
+      socket.send(JSON.stringify({ type: 'presence:leave' }));
+    }
+  }, []);
 
   const hasRunningTimer =
     Boolean(state.shiftStartedAt) ||
@@ -939,13 +941,11 @@ export function ItsmProvider({ children }: { children: React.ReactNode }) {
         setPasswordStatusByUserId(json.passwordStatusByUserId);
       }
       await hydrateScopedWorkspace();
-      if (json.user && wsRef.current?.readyState === WebSocket.OPEN) {
+      if (json.token && wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
-            type: 'identify',
-            userId: json.user.id,
-            userName: json.user.name,
-            userRole: json.user.jobTitle,
+            type: 'auth',
+            token: json.token,
           })
         );
       }
@@ -984,6 +984,7 @@ export function ItsmProvider({ children }: { children: React.ReactNode }) {
       legalName: input.legalName.trim() || input.name.trim(),
       cnpj: input.cnpj.trim(),
       segment: input.segment.trim() || 'Tecnologia & Serviços',
+      logoUrl: input.logoUrl?.trim() || undefined,
       companyType: resolvedBranchType,
       parentClientId: resolvedBranchType === 'filial' ? resolvedParentId : null,
       serviceTier: input.serviceTier,
@@ -3454,6 +3455,117 @@ export function ItsmProvider({ children }: { children: React.ReactNode }) {
     }));
   };
 
+  const resolveAdminTargetClientId = (
+    requested?: string | 'global'
+  ): string | null => {
+    const accessible = getAccessibleClients(activeUser, state.clients);
+    if (
+      requested &&
+      requested !== 'global' &&
+      accessible.some((c) => c.id === requested)
+    ) {
+      return requested;
+    }
+    if (activeUser.clientId) {
+      const own = state.clients.find((c) => c.id === activeUser.clientId);
+      return own?.parentClientId || activeUser.clientId;
+    }
+    return accessible[0]?.id ?? null;
+  };
+
+  const saveSupportTierModels = (
+    tiers: SupportTierModel[],
+    targetClientId: string | 'global' = 'global'
+  ): boolean => {
+    if (activeUser.role !== 'master' && activeUser.role !== 'admin') {
+      return false;
+    }
+    const nowIso = new Date().toISOString();
+    const normalizedTiers: SupportTierModel[] = tiers.map((tier) => ({
+      ...tier,
+      title: tier.title.trim() || `${tier.level} · Camada de Atendimento`,
+      tierTag: tier.tierTag.trim() || `Nível ${tier.level}`,
+      slaTarget: tier.slaTarget.trim() || 'SLA conforme contrato',
+      description: tier.description.trim(),
+      scopeItems: tier.scopeItems
+        .map((item) => item.trim())
+        .filter(Boolean),
+      actionLabel: tier.actionLabel.trim() || `Abrir Fila ${tier.level}`,
+      updatedAt: nowIso,
+      updatedByName: activeUser.name,
+    }));
+
+    if (activeUser.role === 'admin') {
+      const scopedClientId = resolveAdminTargetClientId(targetClientId);
+      if (!scopedClientId) return false;
+      setState((prev) => ({
+        ...prev,
+        supportTierModelsByClient: {
+          ...(prev.supportTierModelsByClient ?? {}),
+          [scopedClientId]: normalizedTiers,
+        },
+      }));
+      return true;
+    }
+
+    if (targetClientId !== 'global') {
+      setState((prev) => ({
+        ...prev,
+        supportTierModelsByClient: {
+          ...(prev.supportTierModelsByClient ?? {}),
+          [targetClientId]: normalizedTiers,
+        },
+      }));
+      return true;
+    }
+
+    setState((prev) => ({
+      ...prev,
+      supportTierModels: normalizedTiers,
+    }));
+    return true;
+  };
+
+  const resetSupportTierModels = (
+    targetClientId: string | 'global' = 'global'
+  ): boolean => {
+    if (activeUser.role !== 'master' && activeUser.role !== 'admin') {
+      return false;
+    }
+
+    if (activeUser.role === 'admin') {
+      const scopedClientId = resolveAdminTargetClientId(targetClientId);
+      if (!scopedClientId) return false;
+      setState((prev) => {
+        const nextMap = { ...(prev.supportTierModelsByClient ?? {}) };
+        delete nextMap[scopedClientId];
+        return {
+          ...prev,
+          supportTierModelsByClient: nextMap,
+        };
+      });
+      return true;
+    }
+
+    if (targetClientId !== 'global') {
+      setState((prev) => {
+        const nextMap = { ...(prev.supportTierModelsByClient ?? {}) };
+        delete nextMap[targetClientId];
+        return {
+          ...prev,
+          supportTierModelsByClient: nextMap,
+        };
+      });
+      return true;
+    }
+
+    setState((prev) => ({
+      ...prev,
+      supportTierModels: createDefaultSupportTierModels(),
+    }));
+    return true;
+  };
+
   const markNotificationRead = (notificationId: string) => {
     setState((prev) => ({
       ...prev,
@@ -3494,6 +3606,10 @@ export function ItsmProvider({ children }: { children: React.ReactNode }) {
           fileName: file.name,
           mimeType: file.type || 'application/octet-stream',
           base64Content,
+          clientId:
+            stateRef.current.activeClientFilter !== 'all'
+              ? stateRef.current.activeClientFilter
+              : activeUser.clientId ?? null,
         }),
       });
       if (!resp.ok) return null;
@@ -3715,6 +3831,8 @@ export function ItsmProvider({ children }: { children: React.ReactNode }) {
         createOnCallShift,
         updateStatusComponent,
         toggleChatOpsConnector,
+        saveSupportTierModels,
+        resetSupportTierModels,
         markNotificationRead,
         markAllNotificationsRead,
         uploadEvidenceFileToServer,

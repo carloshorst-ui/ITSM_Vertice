@@ -1,22 +1,96 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   BookOpen,
   Building2,
   CheckCircle2,
   Headphones,
-  Layers,
   LayoutDashboard,
+  Lightbulb,
+  Pencil,
   Plus,
+  RotateCcw,
+  Save,
   Server,
   ShieldCheck,
   ShoppingBag,
+  Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
 import { useItsm } from '../context/ItsmContext';
-import type { AppModule, Ticket } from '../types/itsm';
+import type { AppModule, SupportTierModel, Ticket } from '../types/itsm';
 import { evaluateTicketSla, PRIORITY_META, TICKET_STATUS_LABELS } from '../utils/itil';
-import { canAccessModule } from '../utils/rbac';
+import {
+  canAccessModule,
+  canEditSupportTierModels,
+  getAccessibleClients,
+  resolveSupportTierModelsForContext,
+} from '../utils/rbac';
+
+const TIER_IMAGE_PRESETS = [
+  {
+    label: 'Atendimento N1 (Service Desk)',
+    src: '/src/assets/images/tier_n1_real_1797097671740.jpg',
+  },
+  {
+    label: 'Especialistas N2 (Infraestrutura)',
+    src: '/src/assets/images/tier_n2_real_1797097669691.jpg',
+  },
+  {
+    label: 'Engenharia N3 & CAB',
+    src: '/src/assets/images/tier_n3_real_1797097672438.jpg',
+  },
+  {
+    label: 'Operação Central NOC / Service Desk',
+    src: '/src/assets/images/service_desk_real_hero_1797097669518.jpg',
+  },
+];
+
+const TIER_MODULE_OPTIONS: Array<{ value: AppModule; label: string }> = [
+  { value: 'tickets', label: 'Chamados & Kanban' },
+  { value: 'cmdb', label: 'CMDB & Inventário de Ativos' },
+  { value: 'changes', label: 'Mudanças, Problemas & CAB' },
+  { value: 'monitoring', label: 'Monitoramento & Conectividade' },
+  { value: 'knowledge', label: 'Base de Conhecimento & KEDB' },
+  { value: 'catalog', label: 'Catálogo de Serviços' },
+  { value: 'clients', label: 'Clientes & Contratos' },
+  { value: 'dashboard', label: 'Painel Executivo & SLA' },
+];
+
+const TIER_COLOR_STYLES: Record<
+  SupportTierModel['accentColor'],
+  { label: string; rimClass: string; accentText: string }
+> = {
+  emerald: {
+    label: 'Esmeralda',
+    rimClass: 'luminous-emerald',
+    accentText: 'text-emerald-700 dark:text-emerald-400',
+  },
+  cyan: {
+    label: 'Ciano',
+    rimClass: 'luminous-cyan',
+    accentText: 'text-sky-700 dark:text-cyan-400',
+  },
+  violet: {
+    label: 'Violeta',
+    rimClass: 'luminous-violet',
+    accentText: 'text-indigo-700 dark:text-indigo-400',
+  },
+  amber: {
+    label: 'Âmbar',
+    rimClass: 'luminous-amber',
+    accentText: 'text-amber-700 dark:text-amber-400',
+  },
+  indigo: {
+    label: 'Índigo',
+    rimClass: 'luminous-indigo',
+    accentText: 'text-blue-700 dark:text-blue-400',
+  },
+};
 
 interface HomeShowcaseModuleProps {
   onOpenNewTicket: () => void;
@@ -219,13 +293,78 @@ function VisualImageFrame({
   );
 }
 
+function UserAvatarStack({
+  users,
+}: {
+  users: Array<{ id: string; name: string; avatarUrl?: string }>;
+}) {
+  const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
+
+  if (users.length === 0) return null;
+
+  return (
+    <div className="flex items-center -space-x-2">
+      {users.slice(0, 4).map((u) => {
+        const initials = u.name
+          .split(' ')
+          .filter(Boolean)
+          .slice(0, 2)
+          .map((part) => part[0]?.toUpperCase() ?? '')
+          .join('');
+        const showImg = Boolean(u.avatarUrl) && !failedIds[u.id];
+
+        return (
+          <div
+            key={u.id}
+            title={u.name}
+            className="relative w-7 h-7 rounded-full ring-2 ring-white dark:ring-[#07142C] bg-slate-200 dark:bg-[#0D2146] flex items-center justify-center overflow-hidden text-[10px] font-bold text-slate-700 dark:text-cyan-200 shrink-0"
+          >
+            {showImg ? (
+              <img
+                src={u.avatarUrl}
+                alt={u.name}
+                referrerPolicy="no-referrer"
+                onError={() =>
+                  setFailedIds((prev) => ({ ...prev, [u.id]: true }))
+                }
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <span>{initials || 'TI'}</span>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
   onOpenNewTicket,
   onNavigateModule,
   onSelectTicket,
 }) => {
-  const { state, activeUser, nowMs } = useItsm();
+  const {
+    state,
+    activeUser,
+    nowMs,
+    setActiveClientFilter,
+    saveSupportTierModels,
+    resetSupportTierModels,
+  } = useItsm();
   const [selectedStageId, setSelectedStageId] = useState<StageId>('n1');
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorActiveTierIdx, setEditorActiveTierIdx] = useState(0);
+  const [editorTargetScope, setEditorTargetScope] = useState<string | 'global'>('global');
+  const [draftTiers, setDraftTiers] = useState<SupportTierModel[]>([]);
+  const [newScopeBullet, setNewScopeBullet] = useState('');
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
+
+  const canEditTiers = canEditSupportTierModels(activeUser.role);
+  const accessibleClients = useMemo(
+    () => getAccessibleClients(activeUser, state.clients),
+    [activeUser, state.clients]
+  );
 
   const scopedTickets = useMemo(() => {
     if (state.activeClientFilter === 'all') return state.tickets;
@@ -240,6 +379,13 @@ export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
     [scopedTickets]
   );
 
+  const scopedContracts = useMemo(() => {
+    if (state.activeClientFilter === 'all') return state.contracts;
+    return state.contracts.filter(
+      (c) => c.clientId === state.activeClientFilter
+    );
+  }, [state.contracts, state.activeClientFilter]);
+
   const slaCompliancePct = useMemo(() => {
     if (scopedTickets.length === 0) return 100;
     const compliantCount = scopedTickets.filter((t) => {
@@ -247,7 +393,11 @@ export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
         t.createdAt,
         t.slaResolutionDueAt,
         t.resolvedAt,
-        nowMs
+        nowMs,
+        {
+          slaPausedAt: t.slaPausedAt,
+          slaPausedSeconds: t.slaPausedSeconds,
+        }
       );
       return info.state !== 'breached';
     }).length;
@@ -307,85 +457,339 @@ export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
     }
   }, [selectedStageId, scopedTickets, n1Tickets, n2Tickets, n3Tickets]);
 
-  const tierCards = useMemo(() => {
-    const grpN1 = state.groups.find((g) => g.id === 'grp-n1');
-    const grpN2 = state.groups.find((g) => g.id === 'grp-n2');
-    const grpN3 = state.groups.find((g) => g.id === 'grp-n3');
+  const resolvedTierContext = useMemo(
+    () => resolveSupportTierModelsForContext(state, activeUser),
+    [state, activeUser]
+  );
 
-    return [
-      {
-        code: '01',
-        tierTag: 'Nível N1',
-        title: 'N1 · Primeiro Contato & Triagem',
-        groupName: grpN1?.name ?? 'Service Desk Central',
-        slaTarget: '1ª resposta em até 15 min',
-        imageSrc: '/src/assets/images/tier_n1_real_1797097671740.jpg',
-        imageAlt: 'Analista de Service Desk N1 em atendimento ao usuário com headset e dois monitores',
-        icon: Headphones,
-        accentText: 'text-emerald-700 dark:text-emerald-400',
-        description:
-          'Recepção omnichannel, validação inicial de impacto, resolução de primeiro contato e roteamento preciso conforme catálogo contratual.',
-        scopeItems: [
-          'Reset de senha, MFA, permissões de acesso e VPN',
-          'Atendimento a estações, PDV e ferramentas corporativas',
-          'Aplicação de runbooks e macros padronizadas de resposta',
-        ],
-        tickets: n1Tickets,
-        actionLabel: 'Abrir Fila N1',
-        targetModule: 'tickets' as AppModule,
-      },
-      {
-        code: '02',
-        tierTag: 'Nível N2',
-        title: 'N2 · Infraestrutura, Redes & Cloud',
-        groupName: grpN2?.name ?? 'Infraestrutura & Cloud',
-        slaTarget: 'Resolução alvo até 4 horas (P2)',
-        imageSrc: '/src/assets/images/tier_n2_real_1797097669691.jpg',
-        imageAlt: 'Especialistas N2 analisando servidores, redes e diagnósticos em sala técnica',
-        icon: Wrench,
-        accentText: 'text-sky-700 dark:text-sky-400',
-        description:
-          'Diagnóstico avançado de servidores, conectividade e serviços em nuvem com rastreamento de dependências diretamente no CMDB.',
-        scopeItems: [
-          'Administração Linux/Windows, Active Directory e clusters',
-          'Firewall, links redundantes, SD-WAN e latência de rede',
-          'Análise de impacto em itens de configuração no CMDB',
-        ],
-        tickets: n2Tickets,
-        actionLabel: 'Explorar Ativos CMDB',
-        targetModule: 'cmdb' as AppModule,
-      },
-      {
-        code: '03',
-        tierTag: 'Nível N3',
-        title: 'N3 · Engenharia, Dados & CAB',
-        groupName: grpN3?.name ?? 'Engenharia & Dados',
-        slaTarget: 'Causa raiz & janelas CAB',
-        imageSrc: '/src/assets/images/tier_n3_real_1797097672438.jpg',
-        imageAlt: 'Engenheiros sêniores N3 analisando arquitetura, latência de dados e mudanças CAB',
-        icon: ShieldCheck,
-        accentText: 'text-indigo-700 dark:text-indigo-400',
-        description:
-          'Especialistas de engenharia de dados, integrações críticas e SecOps responsáveis por erradicar incidentes recorrentes e conduzir mudanças.',
-        scopeItems: [
-          'Tuning de bancos de dados, ERPs fiscais e gateways críticos',
-          'Resposta SecOps, segurança cibernética e trilha LGPD',
-          'Gestão de Problemas (KEDB) e aprovações formais do CAB',
-        ],
-        tickets: n3Tickets,
-        actionLabel: 'Abrir Mudanças & CAB',
-        targetModule: 'changes' as AppModule,
-      },
-    ];
-  }, [state.groups, n1Tickets, n2Tickets, n3Tickets]);
-
-  const svgNodeX: Record<StageId, number> = {
-    intake: 28,
-    n1: 238,
-    n2: 448,
-    n3: 658,
-    kedb: 868,
+  const resolveDefaultEditorScope = (): string | 'global' => {
+    if (activeUser.role === 'admin') {
+      if (
+        state.activeClientFilter !== 'all' &&
+        accessibleClients.some((c) => c.id === state.activeClientFilter)
+      ) {
+        return state.activeClientFilter;
+      }
+      if (activeUser.clientId) {
+        const own = state.clients.find((c) => c.id === activeUser.clientId);
+        return own?.parentClientId || activeUser.clientId;
+      }
+      return accessibleClients[0]?.id ?? 'global';
+    }
+    if (state.activeClientFilter !== 'all') {
+      return state.activeClientFilter;
+    }
+    return 'global';
   };
+
+  const loadDraftForScope = (targetScope: string | 'global'): SupportTierModel[] => {
+    const byClient = state.supportTierModelsByClient ?? {};
+    let source = state.supportTierModels;
+    if (targetScope !== 'global') {
+      if (Array.isArray(byClient[targetScope]) && byClient[targetScope].length > 0) {
+        source = byClient[targetScope];
+      } else {
+        const c = state.clients.find((cl) => cl.id === targetScope);
+        if (
+          c?.parentClientId &&
+          Array.isArray(byClient[c.parentClientId]) &&
+          byClient[c.parentClientId].length > 0
+        ) {
+          source = byClient[c.parentClientId];
+        }
+      }
+    }
+    return source.map((tier) => ({
+      ...tier,
+      scopeItems: [...tier.scopeItems],
+    }));
+  };
+
+  const openTierEditor = (initialTierIdx = 0) => {
+    if (!canEditTiers) return;
+    const scope = resolveDefaultEditorScope();
+    setEditorTargetScope(scope);
+    setDraftTiers(loadDraftForScope(scope));
+    setEditorActiveTierIdx(initialTierIdx);
+    setNewScopeBullet('');
+    setEditorOpen(true);
+  };
+
+  const handleEditorScopeChange = (nextScope: string | 'global') => {
+    setEditorTargetScope(nextScope);
+    setDraftTiers(loadDraftForScope(nextScope));
+    setNewScopeBullet('');
+  };
+
+  const updateDraftTier = (
+    idx: number,
+    patch: Partial<SupportTierModel>
+  ) => {
+    setDraftTiers((prev) =>
+      prev.map((tier, i) => (i === idx ? { ...tier, ...patch } : tier))
+    );
+  };
+
+  const handleAddScopeBullet = (idx: number) => {
+    const clean = newScopeBullet.trim();
+    if (!clean) return;
+    setDraftTiers((prev) =>
+      prev.map((tier, i) =>
+        i === idx
+          ? { ...tier, scopeItems: [...tier.scopeItems, clean] }
+          : tier
+      )
+    );
+    setNewScopeBullet('');
+  };
+
+  const handleUpdateScopeBullet = (
+    tierIdx: number,
+    bulletIdx: number,
+    value: string
+  ) => {
+    setDraftTiers((prev) =>
+      prev.map((tier, i) =>
+        i === tierIdx
+          ? {
+              ...tier,
+              scopeItems: tier.scopeItems.map((b, j) =>
+                j === bulletIdx ? value : b
+              ),
+            }
+          : tier
+      )
+    );
+  };
+
+  const handleMoveScopeBullet = (
+    tierIdx: number,
+    bulletIdx: number,
+    direction: -1 | 1
+  ) => {
+    setDraftTiers((prev) =>
+      prev.map((tier, i) => {
+        if (i !== tierIdx) return tier;
+        const targetIdx = bulletIdx + direction;
+        if (targetIdx < 0 || targetIdx >= tier.scopeItems.length) return tier;
+        const next = [...tier.scopeItems];
+        const [item] = next.splice(bulletIdx, 1);
+        next.splice(targetIdx, 0, item);
+        return { ...tier, scopeItems: next };
+      })
+    );
+  };
+
+  const handleRemoveScopeBullet = (tierIdx: number, bulletIdx: number) => {
+    setDraftTiers((prev) =>
+      prev.map((tier, i) =>
+        i === tierIdx
+          ? {
+              ...tier,
+              scopeItems: tier.scopeItems.filter((_, j) => j !== bulletIdx),
+            }
+          : tier
+      )
+    );
+  };
+
+  const handleSaveTiers = () => {
+    const ok = saveSupportTierModels(draftTiers, editorTargetScope);
+    if (ok) {
+      setEditorOpen(false);
+      const scopeLabel =
+        editorTargetScope === 'global'
+          ? 'padrão global'
+          : state.clients.find((c) => c.id === editorTargetScope)?.name ??
+            'empresa selecionada';
+      setSaveNotice(`Modelo N1/N2/N3 salvo para ${scopeLabel}.`);
+      setTimeout(() => setSaveNotice(null), 4500);
+    }
+  };
+
+  const handleResetTiers = () => {
+    const ok = resetSupportTierModels(editorTargetScope);
+    if (ok) {
+      setEditorOpen(false);
+      setSaveNotice(
+        editorTargetScope === 'global'
+          ? 'Padrão global N1/N2/N3 restaurado.'
+          : 'Personalização removida; camada voltou a herdar o padrão global.'
+      );
+      setTimeout(() => setSaveNotice(null), 4500);
+    }
+  };
+
+  const tierCards = useMemo(() => {
+    return resolvedTierContext.tiers.map((tier) => {
+      const grp = state.groups.find((g) => g.id === tier.groupId);
+      const ticketsForTier =
+        tier.groupId === 'grp-n1'
+          ? n1Tickets
+          : tier.groupId === 'grp-n2'
+            ? n2Tickets
+            : tier.groupId === 'grp-n3'
+              ? n3Tickets
+              : activeTickets.filter((t) => t.groupId === tier.groupId);
+
+      const icon =
+        tier.level === 'N1'
+          ? Headphones
+          : tier.level === 'N2'
+            ? Wrench
+            : ShieldCheck;
+      const colorStyle =
+        TIER_COLOR_STYLES[tier.accentColor] ?? TIER_COLOR_STYLES.cyan;
+
+      return {
+        ...tier,
+        groupName: grp?.name ?? `Equipe ${tier.level}`,
+        icon,
+        rimClass: colorStyle.rimClass,
+        accentText: colorStyle.accentText,
+        tickets: ticketsForTier,
+      };
+    });
+  }, [resolvedTierContext.tiers, state.groups, n1Tickets, n2Tickets, n3Tickets, activeTickets]);
+
+  const stageTicketMetrics = useMemo(() => {
+    const computeTierSla = (list: Ticket[]) => {
+      let breached = 0;
+      let atRisk = 0;
+      for (const t of list) {
+        const info = evaluateTicketSla(
+          t.createdAt,
+          t.slaResolutionDueAt,
+          t.resolvedAt,
+          nowMs,
+          {
+            slaPausedAt: t.slaPausedAt,
+            slaPausedSeconds: t.slaPausedSeconds,
+          }
+        );
+        if (info.state === 'breached') breached += 1;
+        else if (info.state === 'at_risk') atRisk += 1;
+      }
+      return { breached, atRisk };
+    };
+
+    return {
+      n1: computeTierSla(n1Tickets),
+      n2: computeTierSla(n2Tickets),
+      n3: computeTierSla(n3Tickets),
+    };
+  }, [n1Tickets, n2Tickets, n3Tickets, nowMs]);
+
+  const sparklineGeometry = useMemo(() => {
+    const sorted = [...scopedTickets].sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
+    const buckets = [0, 0, 0, 0, 0, 0];
+    if (sorted.length > 0) {
+      const minMs = new Date(sorted[0].createdAt).getTime();
+      const maxMs = Math.max(
+        minMs + 1,
+        new Date(sorted[sorted.length - 1].createdAt).getTime()
+      );
+      for (const t of sorted) {
+        const ratio = (new Date(t.createdAt).getTime() - minMs) / (maxMs - minMs);
+        const idx = Math.min(5, Math.max(0, Math.floor(ratio * 5.99)));
+        buckets[idx] += 1;
+      }
+    }
+    const pointsValues = buckets.map((count, idx) =>
+      count > 0 ? count : idx === 5 ? activeTickets.length : 0
+    );
+    const maxVal = Math.max(1, ...pointsValues);
+    const w = 84;
+    const h = 32;
+    const coords = pointsValues.map((v, i) => ({
+      x: Math.round((i / (pointsValues.length - 1)) * (w - 8) + 4),
+      y: Math.round(h - 5 - (v / maxVal) * (h - 10)),
+    }));
+    const linePath = coords
+      .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
+      .join(' ');
+    const areaPath = `${linePath} L ${coords[coords.length - 1].x} ${h} L ${coords[0].x} ${h} Z`;
+    return {
+      linePath,
+      areaPath,
+      lastPoint: coords[coords.length - 1],
+    };
+  }, [scopedTickets, activeTickets.length]);
+
+  const teamByTier = useMemo(() => {
+    const internalUsers = state.users.filter((u) => u.role !== 'requester');
+    const n1 = internalUsers.filter((u) => u.groupId === 'grp-n1');
+    const n2 = internalUsers.filter((u) => u.groupId === 'grp-n2');
+    const n3 = internalUsers.filter(
+      (u) => u.groupId === 'grp-n3' || u.groupId === 'grp-sec'
+    );
+    const intake = n1.length > 0 ? n1 : internalUsers.slice(0, 3);
+    const formatShortNames = (list: typeof internalUsers) =>
+      list
+        .slice(0, 2)
+        .map((u) => {
+          const parts = u.name.trim().split(' ');
+          return parts.length > 1
+            ? `${parts[0]} ${parts[1][0]}.`
+            : parts[0];
+        })
+        .join(', ');
+
+    return {
+      intake,
+      n1,
+      n2,
+      n3,
+      n1Names: formatShortNames(n1) || 'Equipe N1',
+      n2Names: formatShortNames(n2) || 'Especialistas N2',
+      n3Names: formatShortNames(n3) || 'Engenharia N3',
+    };
+  }, [state.users]);
+
+  const operationalBenchmarks = useMemo(() => {
+    const p1Policy = state.slaPolicies.find((p) => p.priority === 'P1');
+    const p2Policy = state.slaPolicies.find((p) => p.priority === 'P2');
+    const p1ResponseMin = p1Policy?.responseMinutes ?? 15;
+    const n2ResHours = Math.max(
+      1,
+      Math.round((p1Policy?.resolutionMinutes ?? 120) / 60)
+    );
+    const n3ResHours = Math.max(
+      2,
+      Math.round((p2Policy?.resolutionMinutes ?? 240) / 60)
+    );
+    const cabPendingCount = state.changes.filter(
+      (ch) =>
+        ch.stage === 'cab_review' ||
+        ch.stage === 'scheduled' ||
+        ch.stage === 'draft'
+    ).length;
+    const knownErrorsCount = state.articles.filter((a) => a.isKnownError).length;
+    const openProblemsCount = state.problems.filter(
+      (p) => p.status !== 'resolved'
+    ).length;
+    const resolvedTicketsCount = scopedTickets.filter(
+      (t) => t.status === 'resolved' || t.status === 'closed'
+    ).length;
+
+    return {
+      p1ResponseMin,
+      n2ResHours,
+      n3ResHours,
+      cabPendingCount,
+      knownErrorsCount,
+      openProblemsCount,
+      resolvedTicketsCount,
+    };
+  }, [
+    state.slaPolicies,
+    state.changes,
+    state.articles,
+    state.problems,
+    scopedTickets,
+  ]);
 
   return (
     <div className="space-y-8 pb-6">
@@ -476,96 +880,14 @@ export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
         </div>
       </section>
 
-      {/* 2. Faixa de Indicadores Operacionais (4 colunas clicáveis luminosas) */}
-      <section
-        aria-label="Indicadores operacionais em tempo real"
-        className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"
-      >
-        <button
-          type="button"
-          onClick={() => onNavigateModule('tickets')}
-          className="text-left luminous-card luminous-cyan p-4 hover:-translate-y-0.5 transition-all"
-        >
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-300">
-            <span>Chamados Ativos</span>
-            <span className="icon-tile-cyan w-8 h-8 rounded-lg flex items-center justify-center">
-              <Layers className="w-4 h-4" />
-            </span>
-          </div>
-          <div className="mt-2 font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
-            {activeTickets.length}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            De {scopedTickets.length} registros totais no escopo
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigateModule('clients')}
-          className="text-left luminous-card luminous-emerald p-4 hover:-translate-y-0.5 transition-all"
-        >
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-300">
-            <span>Empresas Clientes</span>
-            <span className="icon-tile-emerald w-8 h-8 rounded-lg flex items-center justify-center">
-              <Building2 className="w-4 h-4" />
-            </span>
-          </div>
-          <div className="mt-2 font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
-            {activeClientsCount}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {state.contracts.length} contratos e matrizes de SLA
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigateModule('tickets')}
-          className="text-left luminous-card luminous-amber p-4 hover:-translate-y-0.5 transition-all"
-        >
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-300">
-            <span>Distribuição N1 · N2 · N3</span>
-            <span className="icon-tile-amber w-8 h-8 rounded-lg flex items-center justify-center">
-              <Headphones className="w-4 h-4" />
-            </span>
-          </div>
-          <div className="mt-2 font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
-            {n1Tickets.length} / {n2Tickets.length} / {n3Tickets.length}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Filas ativas por camada técnica
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigateModule('dashboard')}
-          className="text-left luminous-card luminous-violet p-4 hover:-translate-y-0.5 transition-all"
-        >
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-300">
-            <span>Conformidade de SLA</span>
-            <span className="icon-tile-violet w-8 h-8 rounded-lg flex items-center justify-center">
-              <CheckCircle2 className="w-4 h-4" />
-            </span>
-          </div>
-          <div className="mt-2 font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
-            {slaCompliancePct}%
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Monitoramento contínuo de prazos
-          </div>
-        </button>
-      </section>
-
-      {/* 3. Diagrama Interativo de Arquitetura & Escalonamento Service Desk */}
-      <section className="luminous-card luminous-slate p-6 sm:p-7 space-y-6">
-        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
+      {/* 2. Cabeçalho, Carteira e Faixa de Indicadores Operacionais */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-1 max-w-2xl">
-            <div className="text-xs font-semibold text-sky-700 dark:text-sky-400">
+            <div className="text-xs font-semibold text-sky-700 dark:text-cyan-400">
               Fluxo Interativo de Escalonamento
             </div>
-            <h3 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-50">
+            <h3 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               Desenho de Arquitetura & Escalonamento Service Desk
             </h3>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
@@ -573,356 +895,632 @@ export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
             </p>
           </div>
 
-          <div
-            role="tablist"
-            aria-label="Selecionar estágio do fluxo"
-            className="flex flex-wrap gap-1.5"
+          {activeUser.role !== 'requester' && state.clients.length > 0 && (
+            <div className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#081734] px-3 py-2 shrink-0">
+              <label
+                htmlFor="architecture-client-filter"
+                className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap"
+              >
+                Carteira:
+              </label>
+              <select
+                id="architecture-client-filter"
+                value={state.activeClientFilter}
+                onChange={(e) => setActiveClientFilter(e.target.value)}
+                className="bg-transparent text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none pr-1"
+              >
+                <option value="all">
+                  {activeUser.role === 'admin'
+                    ? `Matriz & Filiais (${state.clients.length})`
+                    : `Todas as Empresas (${state.clients.length})`}
+                </option>
+                {state.clients.map((client) => (
+                  <option key={client.id} value={client.id}>
+                    {client.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        {/* Faixa de 4 KPIs com Sparkline, Distribuição Interativa e Medidor Radial de SLA */}
+        <div
+          aria-label="Indicadores operacionais em tempo real"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"
+        >
+          {/* Card 1: Chamados Ativos + Sparkline */}
+          <button
+            type="button"
+            onClick={() => onNavigateModule('tickets')}
+            className="text-left luminous-card luminous-cyan p-4 sm:p-5 hover:-translate-y-0.5 transition-all"
           >
-            {ARCHITECTURE_STAGES.map((stage) => {
-              const isSelected = stage.id === selectedStageId;
-              return (
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-300">
+              Chamados Ativos
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <span className="font-display text-3xl font-bold tabular-nums text-slate-900 dark:text-white">
+                {activeTickets.length}
+              </span>
+              <svg
+                viewBox="0 0 84 32"
+                className="w-[84px] h-8 shrink-0 overflow-visible"
+                aria-hidden="true"
+              >
+                <defs>
+                  <linearGradient id="kpi-spark-fill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.34" />
+                    <stop offset="100%" stopColor="#22d3ee" stopOpacity="0" />
+                  </linearGradient>
+                </defs>
+                <path d={sparklineGeometry.areaPath} fill="url(#kpi-spark-fill)" />
+                <path
+                  d={sparklineGeometry.linePath}
+                  fill="none"
+                  stroke="#22d3ee"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <circle
+                  cx={sparklineGeometry.lastPoint.x}
+                  cy={sparklineGeometry.lastPoint.y}
+                  r="3"
+                  className="fill-cyan-400"
+                />
+              </svg>
+            </div>
+            <div className="mt-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              De {scopedTickets.length} registros totais no escopo
+            </div>
+          </button>
+
+          {/* Card 2: Empresas Clientes */}
+          <button
+            type="button"
+            onClick={() => onNavigateModule('clients')}
+            className="text-left luminous-card luminous-emerald p-4 sm:p-5 hover:-translate-y-0.5 transition-all"
+          >
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-300">
+              Empresas Clientes
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <span className="font-display text-3xl font-bold tabular-nums text-slate-900 dark:text-white">
+                {activeClientsCount}
+              </span>
+              <span className="icon-tile-cyan w-10 h-10 rounded-xl flex items-center justify-center shrink-0">
+                <Building2 className="w-5 h-5" />
+              </span>
+            </div>
+            <div className="mt-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              {scopedContracts.length} contratos e matrizes de SLA
+            </div>
+          </button>
+
+          {/* Card 3: Distribuição N1 · N2 · N3 com atalhos clicáveis */}
+          <div className="luminous-card luminous-amber p-4 sm:p-5 flex flex-col justify-between">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-300">
+              Distribuição N1 · N2 · N3
+            </div>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="font-display text-2xl sm:text-[26px] font-bold tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                {n1Tickets.length} / {n2Tickets.length} / {n3Tickets.length}
+              </span>
+              <div className="flex items-center gap-1">
                 <button
-                  key={stage.id}
                   type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  onClick={() => setSelectedStageId(stage.id)}
-                  className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    isSelected
-                      ? 'bg-sky-600 text-white font-semibold shadow-xs'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                  onClick={() => setSelectedStageId('n1')}
+                  className={`px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold tabular-nums transition-colors whitespace-nowrap ${
+                    selectedStageId === 'n1'
+                      ? 'border-cyan-500/70 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B1E40] text-slate-600 dark:text-slate-300 hover:border-cyan-400'
                   }`}
                 >
-                  {stage.code} · {stage.shortLabel}
+                  N1: {n1Tickets.length}
                 </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* SVG Esquemático Responsivo com Suporte Claro/Escuro */}
-        <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4">
-          <svg
-            viewBox="0 0 1076 226"
-            className="w-full min-w-[760px] h-auto select-none"
-            role="img"
-            aria-label="Diagrama esquemático de fluxo entre Entrada, N1, N2, N3 e Base de Conhecimento"
-          >
-            <defs>
-              <marker
-                id="flow-arrow-muted"
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path
-                  d="M 1 1 L 9 5 L 1 9 z"
-                  className="fill-slate-400 dark:fill-slate-600"
-                />
-              </marker>
-              <marker
-                id="flow-arrow-active"
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path
-                  d="M 1 1 L 9 5 L 1 9 z"
-                  className="fill-sky-600 dark:fill-sky-400"
-                />
-              </marker>
-            </defs>
-
-            {/* Linhas horizontais de fluxo principal */}
-            {(['intake', 'n1', 'n2', 'n3'] as StageId[]).map((fromId, idx) => {
-              const startX = svgNodeX[fromId] + 180;
-              const endX = svgNodeX[ARCHITECTURE_STAGES[idx + 1].id] - 4;
-              const isHighlighted =
-                selectedStageId === fromId ||
-                selectedStageId === ARCHITECTURE_STAGES[idx + 1].id;
-              return (
-                <g key={fromId}>
-                  <line
-                    x1={startX}
-                    y1={96}
-                    x2={endX}
-                    y2={96}
-                    strokeWidth={isHighlighted ? 2.5 : 1.75}
-                    markerEnd={
-                      isHighlighted
-                        ? 'url(#flow-arrow-active)'
-                        : 'url(#flow-arrow-muted)'
-                    }
-                    className={
-                      isHighlighted
-                        ? 'stroke-sky-600 dark:stroke-sky-400'
-                        : 'stroke-slate-300 dark:stroke-slate-700'
-                    }
-                  />
-                  <text
-                    x={(startX + endX) / 2}
-                    y={85}
-                    textAnchor="middle"
-                    className="fill-slate-500 dark:fill-slate-400 text-[9px] font-medium"
-                  >
-                    {idx === 0
-                      ? 'Triagem'
-                      : idx === 1
-                        ? 'Escala N2'
-                        : idx === 2
-                          ? 'Escala N3'
-                          : 'KEDB'}
-                  </text>
-                </g>
-              );
-            })}
-
-            {/* Arco de retroalimentação KEDB -> N1 */}
-            <path
-              d="M 958 152 C 958 202, 328 202, 328 156"
-              fill="none"
-              strokeWidth="1.75"
-              strokeDasharray="5 4"
-              markerEnd="url(#flow-arrow-muted)"
-              className="stroke-teal-600/60 dark:stroke-teal-400/60"
-            />
-            <text
-              x={643}
-              y={212}
-              textAnchor="middle"
-              className="fill-teal-700 dark:fill-teal-400 text-[10px] font-medium"
-            >
-              Retroalimentação contínua: procedimentos e erros conhecidos aceleram o atendimento N1
-            </text>
-
-            {/* Nós interativos */}
-            {ARCHITECTURE_STAGES.map((stage) => {
-              const x = svgNodeX[stage.id];
-              const isSelected = stage.id === selectedStageId;
-              const count =
-                stage.id === 'intake'
-                  ? scopedTickets.length
-                  : stage.id === 'n1'
-                    ? n1Tickets.length
-                    : stage.id === 'n2'
-                      ? n2Tickets.length
-                      : stage.id === 'n3'
-                        ? n3Tickets.length
-                        : state.articles.length;
-
-              const metricUnit =
-                stage.id === 'kedb'
-                  ? 'artigos'
-                  : stage.id === 'intake'
-                    ? 'registros'
-                    : 'ativos';
-
-              return (
-                <g
-                  key={stage.id}
-                  onClick={() => setSelectedStageId(stage.id)}
-                  className="cursor-pointer"
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      setSelectedStageId(stage.id);
-                    }
-                  }}
+                <button
+                  type="button"
+                  onClick={() => setSelectedStageId('n2')}
+                  className={`px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold tabular-nums transition-colors whitespace-nowrap ${
+                    selectedStageId === 'n2'
+                      ? 'border-cyan-500/70 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B1E40] text-slate-600 dark:text-slate-300 hover:border-cyan-400'
+                  }`}
                 >
-                  <rect
-                    x={x}
-                    y={38}
-                    width={180}
-                    height={114}
-                    rx={12}
-                    strokeWidth={isSelected ? 2 : 1.25}
-                    className={
-                      isSelected
-                        ? 'fill-white dark:fill-slate-900 stroke-sky-600 dark:stroke-sky-400'
-                        : 'fill-white dark:fill-slate-900 stroke-slate-200 dark:stroke-slate-700 hover:stroke-sky-400'
-                    }
-                  />
-                  {/* Barra superior discreta */}
-                  <rect
-                    x={x + 12}
-                    y={48}
-                    width={32}
-                    height={4}
-                    rx={2}
-                    className={
-                      isSelected
-                        ? 'fill-sky-600 dark:fill-sky-400'
-                        : 'fill-slate-300 dark:fill-slate-700'
-                    }
-                  />
-                  <text
-                    x={x + 166}
-                    y={55}
-                    textAnchor="end"
-                    className="fill-slate-400 dark:fill-slate-500 text-[10px] font-mono font-semibold"
-                  >
-                    {stage.code}
-                  </text>
-                  <text
-                    x={x + 14}
-                    y={78}
-                    className="fill-slate-900 dark:fill-slate-100 text-[12px] font-bold"
-                  >
-                    {stage.shortLabel}
-                  </text>
-                  <text
-                    x={x + 14}
-                    y={98}
-                    className="fill-slate-500 dark:fill-slate-400 text-[10px]"
-                  >
-                    {stage.id === 'intake'
-                      ? 'Portal · E-mail · Catálogo'
-                      : stage.id === 'n1'
-                        ? 'Triagem · Acessos · VPN'
-                        : stage.id === 'n2'
-                          ? 'Servidores · Rede · CMDB'
-                          : stage.id === 'n3'
-                            ? 'Dados · SecOps · CAB'
-                            : 'KEDB · Runbooks · Guias'}
-                  </text>
-                  <line
-                    x1={x + 14}
-                    y1={115}
-                    x2={x + 166}
-                    y2={115}
-                    className="stroke-slate-100 dark:stroke-slate-800"
-                  />
-                  <text
-                    x={x + 14}
-                    y={136}
-                    className="fill-sky-700 dark:fill-sky-400 text-[11px] font-mono font-semibold"
-                  >
-                    {count} {metricUnit}
-                  </text>
-                  <text
-                    x={x + 166}
-                    y={136}
-                    textAnchor="end"
-                    className="fill-slate-400 dark:fill-slate-500 text-[10px]"
-                  >
-                    {isSelected ? 'Selecionado' : 'Inspecionar'}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
-        </div>
-
-        {/* Painel de Detalhe do Estágio Selecionado */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-5">
-          <div className="lg:col-span-7 space-y-4">
-            <div className="space-y-1">
-              <div className="text-xs font-mono font-semibold text-sky-700 dark:text-sky-400">
-                Etapa {selectedStage.code} · {selectedStage.targetSla}
+                  N2: {n2Tickets.length}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedStageId('n3')}
+                  className={`px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold tabular-nums transition-colors whitespace-nowrap ${
+                    selectedStageId === 'n3'
+                      ? 'border-amber-500/70 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'border-amber-300/60 dark:border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/35 text-amber-700 dark:text-amber-300 hover:border-amber-400'
+                  }`}
+                >
+                  N3: {n3Tickets.length}
+                </button>
               </div>
-              <h4 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-slate-50">
-                {selectedStage.title}
-              </h4>
-              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                {selectedStage.summary}
-              </p>
             </div>
-
-            <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                Escopo operacional desta camada
-              </div>
-              <ul className="space-y-1.5">
-                {selectedStage.responsibilities.map((item) => (
-                  <li
-                    key={item}
-                    className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 mt-0.5 shrink-0" />
-                    <span>{item}</span>
-                  </li>
-                ))}
-              </ul>
+            <div className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+              Filas ativas por camada técnica
             </div>
+          </div>
 
-            <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 dark:border-slate-800">
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                Critério de passagem:{' '}
-                <strong className="font-medium text-slate-700 dark:text-slate-200">
-                  {selectedStage.escalationRule}
-                </strong>
-              </span>
+          {/* Card 4: Conformidade de SLA + Medidor Radial */}
+          {(() => {
+            const radius = 17;
+            const circumference = 2 * Math.PI * radius;
+            const clampedPct = Math.max(0, Math.min(100, slaCompliancePct));
+            const dashOffset =
+              circumference - (clampedPct / 100) * circumference;
+            const isHealthy = clampedPct >= 85;
+            const isCritical = clampedPct < 50;
+            const strokeColor = isHealthy
+              ? '#10b981'
+              : isCritical
+                ? '#f43f5e'
+                : '#f59e0b';
+
+            return (
               <button
                 type="button"
-                onClick={() => onNavigateModule(selectedStage.targetModule)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 transition-colors shrink-0"
+                onClick={() => onNavigateModule('dashboard')}
+                className="text-left luminous-card luminous-violet p-4 sm:p-5 hover:-translate-y-0.5 transition-all"
               >
-                {selectedStage.targetModuleLabel}
-                <ArrowRight className="w-3.5 h-3.5" />
+                <div className="text-xs font-medium text-slate-500 dark:text-slate-300">
+                  Conformidade de SLA
+                </div>
+                <div className="mt-2 flex items-center justify-between gap-3">
+                  <span className="font-display text-3xl font-bold tabular-nums text-slate-900 dark:text-white">
+                    {slaCompliancePct}%
+                  </span>
+                  <div className="relative w-11 h-11 flex items-center justify-center shrink-0">
+                    <svg
+                      viewBox="0 0 44 44"
+                      className="w-11 h-11 -rotate-90"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        cx="22"
+                        cy="22"
+                        r={radius}
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="3.5"
+                        className="text-slate-200 dark:text-slate-800"
+                      />
+                      <circle
+                        cx="22"
+                        cy="22"
+                        r={radius}
+                        fill="none"
+                        stroke={strokeColor}
+                        strokeWidth="3.5"
+                        strokeLinecap="round"
+                        strokeDasharray={circumference}
+                        strokeDashoffset={dashOffset}
+                      />
+                    </svg>
+                    <span className="absolute inset-0 flex items-center justify-center">
+                      {isHealthy ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                      ) : (
+                        <AlertTriangle
+                          className={`w-4 h-4 ${
+                            isCritical ? 'text-rose-500' : 'text-amber-500'
+                          }`}
+                        />
+                      )}
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                  Monitoramento contínuo de prazos
+                </div>
               </button>
+            );
+          })()}
+        </div>
+
+        {/* 3. Diagrama Interativo de 5 Camadas — Operação Multi-Cliente ITIL v4 */}
+        <div className="luminous-card luminous-slate p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-[#142D57] pb-4">
+            <h4 className="font-display text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+              Fluxo Interativo de Escalonamento — Operação Multi-Cliente ITIL v4
+            </h4>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <span>{activeTickets.length} em atendimento</span>
+              <span aria-hidden="true">·</span>
+              <span>SLA {slaCompliancePct}%</span>
             </div>
           </div>
 
-          <div className="lg:col-span-5 flex flex-col justify-between gap-3 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 pt-4 lg:pt-0 lg:pl-6">
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  {selectedStageId === 'kedb'
-                    ? 'Chamados encerrados com lições aprendidas'
-                    : 'Fila ao vivo nesta camada'}
-                </span>
-                <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  {stageTicketsPreview.length} exibidos
-                </span>
+          {/* Grade conectada horizontalmente das 5 etapas */}
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_20px_minmax(0,1fr)_20px_minmax(0,1fr)_20px_minmax(0,1fr)_20px_minmax(0,1fr)] gap-3 xl:gap-1.5 items-stretch">
+            {ARCHITECTURE_STAGES.map((stage, idx) => {
+              const isSelected = stage.id === selectedStageId;
+              const nextStage = ARCHITECTURE_STAGES[idx + 1];
+              const arrowHighlighted =
+                nextStage &&
+                (selectedStageId === stage.id ||
+                  selectedStageId === nextStage.id);
+
+              const cardContainerClass = `group flex flex-col justify-between rounded-xl border p-4 text-left transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+                isSelected
+                  ? 'border-cyan-500 dark:border-cyan-400 bg-sky-50/85 dark:bg-gradient-to-b dark:from-[#0C274E] dark:to-[#071631] shadow-[0_0_26px_-6px_rgba(34,211,238,0.45)]'
+                  : 'border-slate-200 dark:border-[#193563] bg-slate-50/70 dark:bg-[#07142C]/90 hover:border-sky-400/70 dark:hover:border-cyan-500/45'
+              }`;
+
+              const renderStageBody = () => {
+                if (stage.id === 'intake') {
+                  return (
+                    <>
+                      <div className="space-y-2.5">
+                        <div className="font-display text-[13px] font-bold text-slate-900 dark:text-white leading-snug">
+                          01 · Entrada Omnichannel
+                        </div>
+                        <div className="text-[11px] font-medium text-sky-700 dark:text-cyan-300">
+                          Triagem Geral · Canal Único
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                          Portal · E-mail · Catálogo · WhatsApp
+                        </p>
+                        <div className="pt-0.5 text-xs font-semibold tabular-nums text-slate-900 dark:text-white">
+                          {scopedTickets.length} chamados recebidos
+                        </div>
+                      </div>
+
+                      <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-[#16315C] space-y-2.5">
+                        <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+                          <div className="tabular-nums">
+                            Tempo limite 1ª resp.: {operationalBenchmarks.p1ResponseMin}m
+                          </div>
+                          <div>Responsável: Triagem N0</div>
+                        </div>
+                        <UserAvatarStack users={teamByTier.intake} />
+                        <div className="pt-0.5">
+                          <span
+                            className={`inline-flex w-full items-center justify-center rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                              isSelected
+                                ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-800 dark:text-cyan-200'
+                                : 'border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#0B1E40] text-slate-700 dark:text-slate-200 group-hover:border-sky-400'
+                            }`}
+                          >
+                            {isSelected ? 'Fila Selecionada' : 'Inspecionar Fila'}
+                          </span>
+                        </div>
+                      </div>
+                    </>
+                  );
+                }
+
+                if (stage.id === 'n1') {
+                  return (
+                    <>
+                      <div className="space-y-2">
+                        <div className="font-display text-[13px] font-bold text-slate-900 dark:text-white leading-snug">
+                          02 · N1 · Primeiro Contato
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                          Triagem · Acessos · VPN · Incidentes Comuns
+                        </p>
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <span className="text-xs font-bold tabular-nums text-sky-700 dark:text-cyan-300 whitespace-nowrap">
+                            {n1Tickets.length} ativos
+                          </span>
+                          <span
+                            className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap ${
+                              isSelected
+                                ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-800 dark:text-cyan-200'
+                                : 'border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#0B1E40] text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {isSelected ? 'Selecionado' : 'Inspecionar'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-[#16315C] space-y-2.5">
+                        <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                          <div>
+                            SLA Crítico: {stageTicketMetrics.n1.breached} · Alertas: {stageTicketMetrics.n1.atRisk}
+                          </div>
+                          <div>Tempo limite: {operationalBenchmarks.p1ResponseMin}m</div>
+                          <div className="truncate" title={teamByTier.n1Names}>
+                            Analistas: {teamByTier.n1Names}
+                          </div>
+                        </div>
+                        <UserAvatarStack users={teamByTier.n1} />
+                        <div className="text-[11px] font-semibold text-sky-700 dark:text-cyan-300">
+                          Fila Monitorada · Ativa
+                        </div>
+                      </div>
+                    </>
+                  );
+                }
+
+                if (stage.id === 'n2') {
+                  return (
+                    <>
+                      <div className="space-y-2">
+                        <div className="font-display text-[13px] font-bold text-slate-900 dark:text-white leading-snug">
+                          03 · N2 · Especialistas
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                          Servidores · Rede · Cloud · Banco de Dados
+                        </p>
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <span className="text-xs font-bold tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                            {n2Tickets.length} ativos
+                          </span>
+                          <span
+                            className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap ${
+                              isSelected
+                                ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-800 dark:text-cyan-200'
+                                : 'border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#0B1E40] text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {isSelected ? 'Selecionado' : 'Inspecionar'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-[#16315C] space-y-2.5">
+                        <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                          <div>
+                            SLA: {operationalBenchmarks.n2ResHours}h · Escalonamento N1 → N2
+                          </div>
+                          <div>Disponibilidade: 24/7</div>
+                          <div>
+                            SLA Crítico: {stageTicketMetrics.n2.breached} · Alertas: {stageTicketMetrics.n2.atRisk}
+                          </div>
+                        </div>
+                        <UserAvatarStack users={teamByTier.n2} />
+                      </div>
+                    </>
+                  );
+                }
+
+                if (stage.id === 'n3') {
+                  return (
+                    <>
+                      <div className="space-y-2">
+                        <div className="font-display text-[13px] font-bold text-slate-900 dark:text-white leading-snug">
+                          04 · N3 · Engenharia & CAB
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                          Dados · SecOps · DevOps · Comitê de Mudanças
+                        </p>
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <span className="text-xs font-bold tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                            {n3Tickets.length} ativos
+                          </span>
+                          <span
+                            className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap ${
+                              isSelected
+                                ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-800 dark:text-cyan-200'
+                                : 'border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#0B1E40] text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {isSelected ? 'Selecionado' : 'Inspecionar'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-[#16315C] space-y-2.5">
+                        <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                          <div>
+                            SLA: {operationalBenchmarks.n3ResHours}h · Investigação Raiz
+                          </div>
+                          <div>
+                            {operationalBenchmarks.cabPendingCount} em análise de CAB
+                          </div>
+                          <div>
+                            SLA Crítico: {stageTicketMetrics.n3.breached} · Alertas: {stageTicketMetrics.n3.atRisk}
+                          </div>
+                        </div>
+                        <UserAvatarStack users={teamByTier.n3} />
+                      </div>
+                    </>
+                  );
+                }
+
+                return (
+                  <>
+                    <div className="space-y-2">
+                      <div className="font-display text-[13px] font-bold text-slate-900 dark:text-white leading-snug">
+                        05 · Conhecimento & KEDB
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        KEDB · Runbooks · Guias de Solução
+                      </p>
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-xs font-bold tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                          {state.articles.length} artigos vinculados
+                        </span>
+                        <span
+                          className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap ${
+                            isSelected
+                              ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-800 dark:text-cyan-200'
+                              : 'border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#0B1E40] text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {isSelected ? 'Selecionado' : 'Inspecionar'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-[#16315C] space-y-1 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                      <div>Retroalimentação contínua</div>
+                      <div>
+                        {operationalBenchmarks.knownErrorsCount} erros conhecidos · {operationalBenchmarks.openProblemsCount} problemas
+                      </div>
+                      <div className="text-slate-500 dark:text-slate-400">
+                        Procedimentos que aceleram N1
+                      </div>
+                    </div>
+                  </>
+                );
+              };
+
+              return (
+                <React.Fragment key={stage.id}>
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => setSelectedStageId(stage.id)}
+                    className={cardContainerClass}
+                  >
+                    {renderStageBody()}
+                  </button>
+
+                  {nextStage && (
+                    <div
+                      aria-hidden="true"
+                      className="hidden xl:flex items-center justify-center"
+                    >
+                      <div
+                        className={`flex items-center justify-center w-5 h-5 rounded-full transition-colors ${
+                          arrowHighlighted
+                            ? 'text-cyan-600 dark:text-cyan-400'
+                            : 'text-slate-400 dark:text-slate-600'
+                        }`}
+                      >
+                        <ArrowRight className="w-4 h-4" />
+                      </div>
+                    </div>
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </div>
+
+          {/* Faixa inferior de retroalimentação KEDB */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-[#1A3563] bg-slate-50/80 dark:bg-[#081734] px-4 py-3 text-xs text-slate-700 dark:text-slate-200">
+            <div className="flex items-center gap-2.5">
+              <Lightbulb className="w-4 h-4 text-sky-600 dark:text-cyan-400 shrink-0" />
+              <span>
+                Retroalimentação contínua:{' '}
+                <strong className="font-semibold text-slate-900 dark:text-white tabular-nums">
+                  {state.articles.length} procedimentos e {operationalBenchmarks.knownErrorsCount} erros conhecidos (KEDB)
+                </strong>{' '}
+                aceleram o atendimento N1 e consolidam lições de {operationalBenchmarks.resolvedTicketsCount} chamados concluídos.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateModule('knowledge')}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-sky-700 dark:text-cyan-300 hover:underline whitespace-nowrap shrink-0"
+            >
+              Abrir KEDB
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Painel de Detalhe do Estágio Selecionado */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 rounded-xl border border-slate-200 dark:border-[#18335E] bg-slate-50/70 dark:bg-[#051026]/80 p-5">
+            <div className="lg:col-span-7 space-y-4">
+              <div className="space-y-1">
+                <div className="text-xs font-mono font-semibold text-sky-700 dark:text-cyan-400">
+                  Etapa {selectedStage.code} · {selectedStage.targetSla}
+                </div>
+                <h4 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-slate-50">
+                  {selectedStage.title}
+                </h4>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {selectedStage.summary}
+                </p>
               </div>
 
-              {stageTicketsPreview.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-500 dark:text-slate-400">
-                  Nenhum chamado ativo nesta fila para o filtro de empresa atual.
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Escopo operacional desta camada
                 </div>
-              ) : (
-                <div className="space-y-2">
-                  {stageTicketsPreview.map((ticket) => {
-                    const pMeta = PRIORITY_META[ticket.priority];
-                    const clientName =
-                      state.clients.find((c) => c.id === ticket.clientId)
-                        ?.name ?? 'Cliente Corporativo';
+                <ul className="space-y-1.5">
+                  {selectedStage.responsibilities.map((item) => (
+                    <li
+                      key={item}
+                      className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 text-sky-600 dark:text-cyan-400 mt-0.5 shrink-0" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
 
-                    return (
-                      <button
-                        key={ticket.id}
-                        type="button"
-                        onClick={() => onSelectTicket(ticket.id)}
-                        className="w-full text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 hover:border-sky-400 dark:hover:border-sky-600 transition-colors"
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="font-mono font-semibold text-slate-500 dark:text-slate-400">
-                            {ticket.code} ·{' '}
-                            <span className={pMeta.textClass}>{ticket.priority}</span>
-                          </span>
-                          <span className="text-slate-500 dark:text-slate-400">
-                            {TICKET_STATUS_LABELS[ticket.status]}
-                          </span>
-                        </div>
-                        <div className="mt-1 text-xs font-semibold text-slate-900 dark:text-slate-100 line-clamp-1">
-                          {ticket.title}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {clientName}
-                        </div>
-                      </button>
-                    );
-                  })}
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 dark:border-slate-800">
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  Critério de passagem:{' '}
+                  <strong className="font-medium text-slate-700 dark:text-slate-200">
+                    {selectedStage.escalationRule}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigateModule(selectedStage.targetModule)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 transition-colors shrink-0 whitespace-nowrap"
+                >
+                  {selectedStage.targetModuleLabel}
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 flex flex-col justify-between gap-3 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 pt-4 lg:pt-0 lg:pl-6">
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    {selectedStageId === 'kedb'
+                      ? 'Chamados encerrados com lições aprendidas'
+                      : 'Fila ao vivo nesta camada'}
+                  </span>
+                  <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    {stageTicketsPreview.length} exibidos
+                  </span>
                 </div>
-              )}
+
+                {stageTicketsPreview.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-500 dark:text-slate-400">
+                    Nenhum chamado ativo nesta fila para o filtro de empresa atual.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {stageTicketsPreview.map((ticket) => {
+                      const pMeta = PRIORITY_META[ticket.priority];
+                      const clientName =
+                        state.clients.find((c) => c.id === ticket.clientId)
+                          ?.name ?? 'Cliente Corporativo';
+
+                      return (
+                        <button
+                          key={ticket.id}
+                          type="button"
+                          onClick={() => onSelectTicket(ticket.id)}
+                          className="w-full text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 hover:border-sky-400 dark:hover:border-sky-600 transition-colors"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="font-mono font-semibold text-slate-500 dark:text-slate-400">
+                              {ticket.code} ·{' '}
+                              <span className={pMeta.textClass}>{ticket.priority}</span>
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {TICKET_STATUS_LABELS[ticket.status]}
+                            </span>
+                          </div>
+                          <div className="mt-1 text-xs font-semibold text-slate-900 dark:text-slate-100 line-clamp-1">
+                            {ticket.title}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {clientName}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -930,33 +1528,56 @@ export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
 
       {/* 4. Vitrine Visual de Atendimento em Camadas: N1, N2 e N3 */}
       <section className="space-y-4">
-        <div className="flex flex-wrap items-end justify-between gap-3">
-          <div>
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1">
             <div className="text-xs font-semibold text-sky-700 dark:text-sky-400">
               Estrutura Especializada de Suporte
             </div>
             <h3 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-50">
               Modelo Visual de Atendimento N1, N2 e N3
             </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Cada nível opera com grupo técnico dedicado, metas de SLA e fila sincronizada ao Kanban.
+              {resolvedTierContext.sourceScope === 'client' && resolvedTierContext.resolvedClientId && (
+                <>
+                  {' · '}
+                  <span className="font-medium text-sky-700 dark:text-cyan-300">
+                    Modelo personalizado para{' '}
+                    {state.clients.find(
+                      (c) => c.id === resolvedTierContext.resolvedClientId
+                    )?.name ?? 'esta empresa'}
+                  </span>
+                </>
+              )}
+            </p>
           </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Cada nível opera com grupo técnico dedicado, metas de SLA e fila sincronizada ao Kanban.
-          </p>
+
+          <div className="flex flex-wrap items-center gap-3">
+            {saveNotice && (
+              <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                {saveNotice}
+              </span>
+            )}
+            {canEditTiers && (
+              <button
+                type="button"
+                onClick={() => openTierEditor(0)}
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#081734] px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:border-cyan-400/60 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Pencil className="w-3.5 h-3.5 text-sky-600 dark:text-cyan-400" />
+                Editar Modelo N1, N2 e N3
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {tierCards.map((tier, idx) => {
             const Icon = tier.icon;
-            const rimClass =
-              idx === 0
-                ? 'luminous-emerald'
-                : idx === 1
-                  ? 'luminous-cyan'
-                  : 'luminous-violet';
             return (
               <article
-                key={tier.code}
-                className={`group flex flex-col justify-between luminous-card ${rimClass} p-5 space-y-5 transition-all`}
+                key={tier.id}
+                className={`group flex flex-col justify-between luminous-card ${tier.rimClass} p-5 space-y-5 transition-all`}
               >
                 <div className="space-y-4">
                   <VisualImageFrame
@@ -973,9 +1594,22 @@ export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
                         <Icon className="w-3.5 h-3.5" />
                         {tier.code}. {tier.tierTag}
                       </span>
-                      <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                        {tier.tickets.length} ativos
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                          {tier.tickets.length} ativos
+                        </span>
+                        {canEditTiers && (
+                          <button
+                            type="button"
+                            onClick={() => openTierEditor(idx)}
+                            title={`Editar camada ${tier.level}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-[#1E3A6A] bg-slate-50 dark:bg-[#0B1E40] px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-cyan-400 transition-colors whitespace-nowrap"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Editar
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <h4 className="font-display text-base font-bold text-slate-900 dark:text-slate-50">
@@ -992,9 +1626,9 @@ export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
                   </div>
 
                   <ul className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-                    {tier.scopeItems.map((bullet) => (
+                    {tier.scopeItems.map((bullet, bulletIdx) => (
                       <li
-                        key={bullet}
+                        key={`${tier.id}-item-${bulletIdx}`}
                         className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300"
                       >
                         <span className="mt-1.5 h-1.5 w-1.5 rounded-xs bg-sky-600 dark:bg-sky-400 shrink-0" />
@@ -1049,6 +1683,442 @@ export const HomeShowcaseModule: React.FC<HomeShowcaseModuleProps> = ({
           })}
         </div>
       </section>
+
+      {/* Modal de Edição da Estrutura Especializada de Suporte (Master e Administrador) */}
+      {editorOpen && canEditTiers && draftTiers[editorActiveTierIdx] && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="tier-editor-title"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setEditorOpen(false);
+          }}
+        >
+          <div className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#07142C] shadow-2xl overflow-hidden">
+            {/* Cabeçalho do Editor */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-[#142D57] px-6 py-4">
+              <div>
+                <div className="text-xs font-semibold text-sky-700 dark:text-cyan-400">
+                  Estrutura Especializada de Suporte
+                </div>
+                <h4
+                  id="tier-editor-title"
+                  className="font-display text-lg font-bold text-slate-900 dark:text-white"
+                >
+                  Editar Modelo Visual de Atendimento N1, N2 e N3
+                </h4>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setEditorOpen(false)}
+                aria-label="Fechar editor"
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-[#0D2146]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Barra de Escopo (Master global ou por empresa / Administrador apenas sua Matriz e Filiais) */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-[#142D57] bg-slate-50/80 dark:bg-[#051026] px-6 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="tier-editor-scope"
+                  className="text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap"
+                >
+                  Escopo da edição:
+                </label>
+                <select
+                  id="tier-editor-scope"
+                  value={editorTargetScope}
+                  onChange={(e) => handleEditorScopeChange(e.target.value)}
+                  className="rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#081734] px-3 py-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+                >
+                  {activeUser.role === 'master' && (
+                    <option value="global">
+                      Padrão Global do Sistema (Todas as Empresas)
+                    </option>
+                  )}
+                  {accessibleClients.map((client) => (
+                    <option key={client.id} value={client.id}>
+                      {client.code} · {client.name}
+                      {client.companyType === 'filial' ? ' (Filial)' : ' (Matriz)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5" role="tablist">
+                {draftTiers.map((tier, idx) => (
+                  <button
+                    key={tier.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={idx === editorActiveTierIdx}
+                    onClick={() => {
+                      setEditorActiveTierIdx(idx);
+                      setNewScopeBullet('');
+                    }}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      idx === editorActiveTierIdx
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-white dark:bg-[#081734] border border-slate-200 dark:border-[#1E3A6A] text-slate-600 dark:text-slate-300 hover:border-cyan-400'
+                    }`}
+                  >
+                    {tier.code} · {tier.level}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Corpo Rolável com Campos da Camada Selecionada */}
+            {(() => {
+              const activeTier = draftTiers[editorActiveTierIdx];
+              return (
+                <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <label className="space-y-1.5 block">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        Título da Camada
+                      </span>
+                      <input
+                        type="text"
+                        value={activeTier.title}
+                        onChange={(e) =>
+                          updateDraftTier(editorActiveTierIdx, {
+                            title: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                      />
+                    </label>
+
+                    <label className="space-y-1.5 block">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        Etiqueta do Nível
+                      </span>
+                      <input
+                        type="text"
+                        value={activeTier.tierTag}
+                        onChange={(e) =>
+                          updateDraftTier(editorActiveTierIdx, {
+                            tierTag: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                      />
+                    </label>
+
+                    <label className="space-y-1.5 block">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        Equipe Técnica Vinculada
+                      </span>
+                      <select
+                        value={activeTier.groupId}
+                        onChange={(e) =>
+                          updateDraftTier(editorActiveTierIdx, {
+                            groupId: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                      >
+                        {state.groups.map((grp) => (
+                          <option key={grp.id} value={grp.id}>
+                            {grp.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="space-y-1.5 block">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        Meta de SLA Exibida
+                      </span>
+                      <input
+                        type="text"
+                        value={activeTier.slaTarget}
+                        onChange={(e) =>
+                          updateDraftTier(editorActiveTierIdx, {
+                            slaTarget: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="space-y-1.5 block">
+                    <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Descrição Operacional
+                    </span>
+                    <textarea
+                      rows={3}
+                      value={activeTier.description}
+                      onChange={(e) =>
+                        updateDraftTier(editorActiveTierIdx, {
+                          description: e.target.value,
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                  </label>
+
+                  {/* Responsabilidades / Itens de Escopo */}
+                  <div className="space-y-2.5">
+                    <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Atividades e Escopo da Camada ({activeTier.scopeItems.length})
+                    </div>
+                    <div className="space-y-2">
+                      {activeTier.scopeItems.map((bullet, bulletIdx) => (
+                        <div
+                          key={`edit-bullet-${bulletIdx}`}
+                          className="flex items-center gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={bullet}
+                            onChange={(e) =>
+                              handleUpdateScopeBullet(
+                                editorActiveTierIdx,
+                                bulletIdx,
+                                e.target.value
+                              )
+                            }
+                            className="flex-1 rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-1.5 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleMoveScopeBullet(
+                                editorActiveTierIdx,
+                                bulletIdx,
+                                -1
+                              )
+                            }
+                            disabled={bulletIdx === 0}
+                            title="Mover para cima"
+                            className="rounded-lg border border-slate-200 dark:border-[#1E3A6A] p-1.5 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white disabled:opacity-35"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleMoveScopeBullet(
+                                editorActiveTierIdx,
+                                bulletIdx,
+                                1
+                              )
+                            }
+                            disabled={
+                              bulletIdx === activeTier.scopeItems.length - 1
+                            }
+                            title="Mover para baixo"
+                            className="rounded-lg border border-slate-200 dark:border-[#1E3A6A] p-1.5 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white disabled:opacity-35"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRemoveScopeBullet(
+                                editorActiveTierIdx,
+                                bulletIdx
+                              )
+                            }
+                            title="Remover item"
+                            className="rounded-lg border border-slate-200 dark:border-[#1E3A6A] p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={newScopeBullet}
+                        onChange={(e) => setNewScopeBullet(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddScopeBullet(editorActiveTierIdx);
+                          }
+                        }}
+                        placeholder="Adicionar nova atividade de escopo..."
+                        className="flex-1 rounded-lg border border-dashed border-slate-300 dark:border-[#1E3A6A] bg-slate-50/70 dark:bg-[#051026] px-3 py-1.5 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleAddScopeBullet(editorActiveTierIdx)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-slate-900 dark:bg-[#0D2146] border border-slate-200 dark:border-[#1E3A6A] px-3 py-1.5 text-xs font-semibold text-white hover:brightness-110 whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Adicionar
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Ação do Card & Estilo Visual */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100 dark:border-[#142D57]">
+                    <label className="space-y-1.5 block">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        Texto do Botão
+                      </span>
+                      <input
+                        type="text"
+                        value={activeTier.actionLabel}
+                        onChange={(e) =>
+                          updateDraftTier(editorActiveTierIdx, {
+                            actionLabel: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                      />
+                    </label>
+
+                    <label className="space-y-1.5 block">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        Módulo de Destino
+                      </span>
+                      <select
+                        value={activeTier.targetModule}
+                        onChange={(e) =>
+                          updateDraftTier(editorActiveTierIdx, {
+                            targetModule: e.target.value as AppModule,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                      >
+                        {TIER_MODULE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="space-y-1.5 block">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        Cor de Destaque
+                      </span>
+                      <select
+                        value={activeTier.accentColor}
+                        onChange={(e) =>
+                          updateDraftTier(editorActiveTierIdx, {
+                            accentColor: e.target.value as SupportTierModel['accentColor'],
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                      >
+                        {Object.entries(TIER_COLOR_STYLES).map(([key, cfg]) => (
+                          <option key={key} value={key}>
+                            {cfg.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* Imagem Ilustrativa */}
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center pt-2 border-t border-slate-100 dark:border-[#142D57]">
+                    <div className="md:col-span-4">
+                      <VisualImageFrame
+                        src={activeTier.imageSrc}
+                        alt={activeTier.imageAlt}
+                        fallbackCode={`${activeTier.code} · ${activeTier.level}`}
+                        fallbackTitle={activeTier.title}
+                        aspectClass="aspect-[16/10]"
+                      />
+                    </div>
+                    <div className="md:col-span-8 space-y-3">
+                      <label className="space-y-1.5 block">
+                        <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                          Imagem do Modelo Visual
+                        </span>
+                        <select
+                          value={
+                            TIER_IMAGE_PRESETS.some(
+                              (p) => p.src === activeTier.imageSrc
+                            )
+                              ? activeTier.imageSrc
+                              : 'custom'
+                          }
+                          onChange={(e) => {
+                            if (e.target.value !== 'custom') {
+                              updateDraftTier(editorActiveTierIdx, {
+                                imageSrc: e.target.value,
+                              });
+                            }
+                          }}
+                          className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                        >
+                          {TIER_IMAGE_PRESETS.map((preset) => (
+                            <option key={preset.src} value={preset.src}>
+                              {preset.label}
+                            </option>
+                          ))}
+                          <option value="custom">Caminho ou URL personalizada</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1.5 block">
+                        <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                          Caminho / URL da Imagem
+                        </span>
+                        <input
+                          type="text"
+                          value={activeTier.imageSrc}
+                          onChange={(e) =>
+                            updateDraftTier(editorActiveTierIdx, {
+                              imageSrc: e.target.value,
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-200 dark:border-[#1E3A6A] bg-white dark:bg-[#051026] px-3 py-2 font-mono text-[11px] text-slate-900 dark:text-white focus:border-cyan-400 focus:outline-none"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Rodapé de Ações */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-[#142D57] bg-slate-50/80 dark:bg-[#051026] px-6 py-4">
+              <button
+                type="button"
+                onClick={handleResetTiers}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#1E3A6A] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#0D2146] transition-colors whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                {editorTargetScope === 'global'
+                  ? 'Restaurar Padrão Original'
+                  : 'Herdar Padrão Global'}
+              </button>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setEditorOpen(false)}
+                  className="rounded-lg border border-slate-200 dark:border-[#1E3A6A] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#0D2146] transition-colors whitespace-nowrap"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveTiers}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-700 transition-colors whitespace-nowrap"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Salvar Alterações
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 5. Bento Assimétrico de Capacidades Multi-Cliente & Governança */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">

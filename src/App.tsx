@@ -52,6 +52,7 @@ import { RequesterPortalModule } from './components/RequesterPortalModule';
 import { TicketDetailPanel } from './components/TicketDetailPanel';
 import { TicketsModule } from './components/TicketsModule';
 import { UserAvatar } from './components/UserAvatar';
+import { CompanyLogoMark } from './components/CompanyLogo';
 import { ItsmProvider, useItsm } from './context/ItsmContext';
 import type { AppModule } from './types/itsm';
 import { formatDateTimeBr, formatSecondsClock } from './utils/itil';
@@ -60,6 +61,7 @@ import {
   canAccessModule,
   getDefaultModuleForRole,
   isMasterRole,
+  resolveContextualCompanyForBranding,
   USER_ROLE_SHORT_LABELS,
 } from './utils/rbac';
 
@@ -389,6 +391,11 @@ function WorkspaceShell({ darkMode, onToggleDarkMode }: WorkspaceShellProps) {
     [state.clients, activeUser.clientId]
   );
 
+  const contextualBranding = useMemo(
+    () => resolveContextualCompanyForBranding(state, activeUser),
+    [state, activeUser]
+  );
+
   const handleOpenTicket = (ticketId: string) => {
     setSelectedTicketId(ticketId);
   };
@@ -436,17 +443,67 @@ function WorkspaceShell({ darkMode, onToggleDarkMode }: WorkspaceShellProps) {
   const renderNavContent = (isCollapsed: boolean) => (
     <div className="flex h-full flex-col justify-between bg-[#07142C] dark:bg-[#040D1F] border-r border-sky-900/30 dark:border-[#122A54] text-slate-200 select-none">
       <div className="space-y-4 overflow-y-auto pb-3">
-        {/* Marca Vértice com caixa luminosa estilo print */}
+        {/* Marca Vértice + Logo da Empresa ao lado do Logo do Sistema */}
         <div className="px-3 pt-3 pb-1 shrink-0">
-          <div className="flex items-center justify-between rounded-xl border border-cyan-500/25 bg-[#0A1D42]/90 px-3 py-2.5 shadow-[0_0_24px_-10px_rgba(34,211,238,0.4)]">
-            {!isCollapsed && (
-              <div className="flex items-center gap-2.5 min-w-0">
+          <div
+            className={`flex ${
+              isCollapsed
+                ? 'flex-col items-center gap-2 px-2 py-2.5'
+                : 'items-center justify-between gap-2 px-3 py-2.5'
+            } rounded-xl border border-cyan-500/25 bg-[#0A1D42]/90 shadow-[0_0_24px_-10px_rgba(34,211,238,0.4)]`}
+          >
+            {isCollapsed ? (
+              <div className="flex items-center justify-center gap-1">
+                <div
+                  title="Vértice ITSM"
+                  className="w-5 h-5 rounded-md bg-gradient-to-br from-cyan-400 to-indigo-600 flex items-center justify-center text-white font-display font-bold text-[10px] shrink-0 shadow-[0_0_10px_-2px_rgba(34,211,238,0.7)]"
+                >
+                  V
+                </div>
+                {contextualBranding && (
+                  <CompanyLogoMark
+                    company={contextualBranding.company}
+                    logoSrc={contextualBranding.logoUrl}
+                    size="xs"
+                    variant="sidebar_lockup"
+                    className="!w-5 !h-5 !rounded-md"
+                  />
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 min-w-0 flex-1">
                 <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-cyan-400 to-indigo-600 flex items-center justify-center text-white font-display font-bold text-sm shrink-0 shadow-[0_0_14px_-2px_rgba(34,211,238,0.7)]">
                   V
                 </div>
-                <span className="font-display text-[15px] font-bold tracking-tight text-white whitespace-nowrap truncate">
-                  Vértice ITSM
-                </span>
+
+                {contextualBranding && (
+                  <>
+                    <span
+                      className="h-5 w-px bg-white/20 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <CompanyLogoMark
+                      company={contextualBranding.company}
+                      logoSrc={contextualBranding.logoUrl}
+                      size="sm"
+                      variant="sidebar_lockup"
+                    />
+                  </>
+                )}
+
+                <div className="min-w-0 flex-1">
+                  <div className="font-display text-[14px] font-bold tracking-tight text-white whitespace-nowrap truncate leading-tight">
+                    Vértice ITSM
+                  </div>
+                  {contextualBranding && (
+                    <div
+                      title={contextualBranding.company.name}
+                      className="text-[10px] font-medium text-cyan-200/85 truncate leading-tight mt-0.5"
+                    >
+                      {contextualBranding.company.name}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -454,7 +511,7 @@ function WorkspaceShell({ darkMode, onToggleDarkMode }: WorkspaceShellProps) {
               type="button"
               onClick={() => setSidebarCollapsed((c) => !c)}
               aria-label={isCollapsed ? 'Expandir menu' : 'Recolher menu'}
-              className="hidden lg:inline-flex rounded-lg p-1.5 text-slate-300 hover:bg-white/10 hover:text-cyan-300 transition-colors"
+              className="hidden lg:inline-flex rounded-lg p-1.5 text-slate-300 hover:bg-white/10 hover:text-cyan-300 transition-colors shrink-0"
             >
               {isCollapsed ? (
                 <PanelLeftOpen className="w-4 h-4" />
@@ -466,7 +523,7 @@ function WorkspaceShell({ darkMode, onToggleDarkMode }: WorkspaceShellProps) {
             <button
               type="button"
               onClick={() => setMobileMenuOpen(false)}
-              className="lg:hidden rounded-lg p-1.5 text-slate-300 hover:bg-white/10"
+              className="lg:hidden rounded-lg p-1.5 text-slate-300 hover:bg-white/10 shrink-0"
               aria-label="Fechar menu"
             >
               <X className="w-4 h-4" />
@@ -751,9 +808,40 @@ function WorkspaceShell({ darkMode, onToggleDarkMode }: WorkspaceShellProps) {
             </button>
 
             <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 truncate">
-              <span className="hidden sm:inline font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+              <span className="hidden sm:inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                <span className="w-5 h-5 rounded-md bg-gradient-to-br from-cyan-500 to-indigo-600 inline-flex items-center justify-center text-white font-display font-bold text-[10px]">
+                  V
+                </span>
                 Vértice ITSM
               </span>
+              {contextualBranding && (
+                <>
+                  <span
+                    className="hidden sm:inline h-4 w-px bg-slate-200 dark:bg-slate-700 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <CompanyLogoMark
+                      company={contextualBranding.company}
+                      logoSrc={contextualBranding.logoUrl}
+                      size="xs"
+                    />
+                    <span className="hidden sm:inline font-medium text-slate-800 dark:text-slate-100 truncate max-w-[170px]">
+                      {contextualBranding.company.name}
+                    </span>
+                    {canSwitchProfile && state.activeClientFilter !== 'all' && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveClientFilter('all')}
+                        title="Voltar para visão global (Todas as Empresas)"
+                        className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </span>
+                </>
+              )}
               <span className="hidden sm:inline text-slate-300 dark:text-slate-700" aria-hidden="true">
                 /
               </span>

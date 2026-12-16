@@ -43,26 +43,32 @@ export function isAllowedRequestOrigin(
   requestHost?: string | undefined
 ): boolean {
   if (!originHeader) return false;
-  if (originHeader === getExpectedOrigin()) return true;
+
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+    return false;
+  }
+
+  if (parsedOrigin.origin === getExpectedOrigin()) return true;
 
   const sharedUrl = process.env['SHARED_APP_URL'];
   if (sharedUrl) {
     try {
-      if (originHeader === new URL(sharedUrl).origin) return true;
+      if (parsedOrigin.origin === new URL(sharedUrl).origin) return true;
     } catch {
       // ignore malformed SHARED_APP_URL
     }
   }
 
   if (requestHost) {
-    try {
-      const originHost = new URL(originHeader).host;
-      const cleanHost = requestHost.split(',')[0]?.trim();
-      if (originHost && cleanHost && originHost === cleanHost) {
-        return true;
-      }
-    } catch {
-      return false;
+    const cleanHost = requestHost.split(',')[0]?.trim().toLowerCase();
+    if (cleanHost && parsedOrigin.host.toLowerCase() === cleanHost) {
+      return true;
     }
   }
   return false;

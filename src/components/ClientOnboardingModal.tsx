@@ -31,6 +31,7 @@ import {
   buildSlaPoliciesForTier,
   formatCurrencyBrl,
 } from '../utils/itil';
+import { CompanyLogoUploader } from './CompanyLogo';
 
 interface ClientOnboardingModalProps {
   open: boolean;
@@ -85,6 +86,7 @@ export function ClientOnboardingModal({
   const [supportHours, setSupportHours] = useState('24x7x365');
   const [status, setStatus] = useState<ClientStatus>('active');
   const [notes, setNotes] = useState('');
+  const [logoUrl, setLogoUrl] = useState('');
 
   // 2. Contrato & Faturamento
   const [ctrTitle, setCtrTitle] = useState(
@@ -258,6 +260,7 @@ export function ClientOnboardingModal({
       legalName: legalName || name,
       cnpj: cnpj || '00.000.000/0001-00',
       segment,
+      logoUrl: logoUrl.trim() || undefined,
       companyType: resolvedBranchType,
       parentClientId: resolvedParentId,
       serviceTier,
@@ -286,6 +289,7 @@ export function ClientOnboardingModal({
     setCnpj('');
     setEmail('');
     setNotes('');
+    setLogoUrl('');
     setDraftCatalog([]);
     setDraftUsers([]);
     setErrorMsg('');
@@ -519,6 +523,24 @@ export function ClientOnboardingModal({
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
                 />
               </label>
+
+              {(() => {
+                const selectedMatriz =
+                  (isMaster ? companyType === 'filial' : true)
+                    ? matrizOptions.find(
+                        (m) => m.id === (parentClientId || lockedMatrizId)
+                      )
+                    : undefined;
+                return (
+                  <CompanyLogoUploader
+                    companyName={name}
+                    value={logoUrl || undefined}
+                    inheritedLogoUrl={selectedMatriz?.logoUrl}
+                    inheritedFromName={selectedMatriz?.name}
+                    onChange={(next) => setLogoUrl(next ?? '')}
+                  />
+                );
+              })()}
             </div>
           )}
 

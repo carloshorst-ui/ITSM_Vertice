@@ -1,6 +1,77 @@
-import type { Asset, ItsmWorkspaceState } from '../types/itsm';
+import type { Asset, ItsmWorkspaceState, SupportTierModel } from '../types/itsm';
 import { buildSlaPoliciesForTier } from '../utils/itil';
 import { buildDefaultMonitoringConfig } from '../utils/monitoring';
+
+export function createDefaultSupportTierModels(): SupportTierModel[] {
+  return [
+    {
+      id: 'tier-n1',
+      code: '01',
+      level: 'N1',
+      tierTag: 'Nível N1',
+      title: 'N1 · Primeiro Contato & Triagem',
+      groupId: 'grp-n1',
+      slaTarget: '1ª resposta em até 15 min',
+      imageSrc: '/src/assets/images/tier_n1_real_1797097671740.jpg',
+      imageAlt:
+        'Analista de Service Desk N1 em atendimento ao usuário com headset e dois monitores',
+      accentColor: 'emerald',
+      description:
+        'Recepção omnichannel, validação inicial de impacto, resolução de primeiro contato e roteamento preciso conforme catálogo contratual.',
+      scopeItems: [
+        'Reset de senha, MFA, permissões de acesso e VPN',
+        'Atendimento a estações, PDV e ferramentas corporativas',
+        'Aplicação de runbooks e macros padronizadas de resposta',
+      ],
+      actionLabel: 'Abrir Fila N1',
+      targetModule: 'tickets',
+    },
+    {
+      id: 'tier-n2',
+      code: '02',
+      level: 'N2',
+      tierTag: 'Nível N2',
+      title: 'N2 · Infraestrutura, Redes & Cloud',
+      groupId: 'grp-n2',
+      slaTarget: 'Resolução alvo até 4 horas (P2)',
+      imageSrc: '/src/assets/images/tier_n2_real_1797097669691.jpg',
+      imageAlt:
+        'Especialistas N2 analisando servidores, redes e diagnósticos em sala técnica',
+      accentColor: 'cyan',
+      description:
+        'Diagnóstico avançado de servidores, conectividade e serviços em nuvem com rastreamento de dependências diretamente no CMDB.',
+      scopeItems: [
+        'Administração Linux/Windows, Active Directory e clusters',
+        'Firewall, links redundantes, SD-WAN e latência de rede',
+        'Análise de impacto em itens de configuração no CMDB',
+      ],
+      actionLabel: 'Explorar Ativos CMDB',
+      targetModule: 'cmdb',
+    },
+    {
+      id: 'tier-n3',
+      code: '03',
+      level: 'N3',
+      tierTag: 'Nível N3',
+      title: 'N3 · Engenharia, Dados & CAB',
+      groupId: 'grp-n3',
+      slaTarget: 'Causa raiz & janelas CAB',
+      imageSrc: '/src/assets/images/tier_n3_real_1797097672438.jpg',
+      imageAlt:
+        'Engenheiros sêniores N3 analisando arquitetura, latência de dados e mudanças CAB',
+      accentColor: 'violet',
+      description:
+        'Especialistas de engenharia de dados, integrações críticas e SecOps responsáveis por erradicar incidentes recorrentes e conduzir mudanças.',
+      scopeItems: [
+        'Tuning de bancos de dados, ERPs fiscais e gateways críticos',
+        'Resposta SecOps, segurança cibernética e trilha LGPD',
+        'Gestão de Problemas (KEDB) e aprovações formais do CAB',
+      ],
+      actionLabel: 'Abrir Mudanças & CAB',
+      targetModule: 'changes',
+    },
+  ];
+}
 
 function minutesAgo(mins: number): string {
   return new Date(Date.now() - mins * 60_000).toISOString();
@@ -5328,6 +5399,8 @@ export function createInitialSeedState(): ItsmWorkspaceState {
         read: true,
       },
     ],
+    supportTierModels: createDefaultSupportTierModels(),
+    supportTierModelsByClient: {},
   };
 
   return {

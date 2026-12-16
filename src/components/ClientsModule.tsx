@@ -43,6 +43,7 @@ import { USER_ROLE_LABELS } from '../utils/rbac';
 import { PriorityText, StatusText } from './StatusIndicator';
 import { UserAvatar } from './UserAvatar';
 import { ClientOnboardingModal } from './ClientOnboardingModal';
+import { CompanyLogoMark, resolveCompanyLogoSrc } from './CompanyLogo';
 
 interface ClientsModuleProps {
   onSelectTicket: (ticketId: string) => void;
@@ -524,15 +525,22 @@ export function ClientsModule({
                     </span>
                   </div>
 
-                  <div>
-                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {client.name}
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                      {client.companyType === 'filial'
-                        ? `Filial (${state.clients.find((m) => m.id === client.parentClientId)?.name ?? 'Matriz'})`
-                        : 'Matriz'}{' '}
-                      · {client.serviceTier} · CNPJ {client.cnpj}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <CompanyLogoMark
+                      company={client}
+                      logoSrc={resolveCompanyLogoSrc(client, state.clients)}
+                      size="sm"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {client.name}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                        {client.companyType === 'filial'
+                          ? `Filial (${state.clients.find((m) => m.id === client.parentClientId)?.name ?? 'Matriz'})`
+                          : 'Matriz'}{' '}
+                        · {client.serviceTier} · CNPJ {client.cnpj}
+                      </div>
                     </div>
                   </div>
 
@@ -558,34 +566,44 @@ export function ClientsModule({
             {/* Cabeçalho da Empresa */}
             <div className="p-6 border-b border-slate-200 dark:border-slate-800 space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                      {selectedClient.code}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-medium text-sky-700 dark:text-sky-400">
-                      {selectedClient.companyType === 'filial'
-                        ? `Filial (${state.clients.find((m) => m.id === selectedClient.parentClientId)?.name ?? 'Matriz'})`
-                        : 'Unidade Matriz'}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{selectedClient.segment}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{selectedClient.serviceTier}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono">CNPJ {selectedClient.cnpj}</span>
+                <div className="flex items-start gap-3.5 min-w-0">
+                  <CompanyLogoMark
+                    company={selectedClient}
+                    logoSrc={resolveCompanyLogoSrc(
+                      selectedClient,
+                      state.clients
+                    )}
+                    size="lg"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                        {selectedClient.code}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-medium text-sky-700 dark:text-sky-400">
+                        {selectedClient.companyType === 'filial'
+                          ? `Filial (${state.clients.find((m) => m.id === selectedClient.parentClientId)?.name ?? 'Matriz'})`
+                          : 'Unidade Matriz'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{selectedClient.segment}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{selectedClient.serviceTier}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">CNPJ {selectedClient.cnpj}</span>
+                    </div>
+                    <h2 className="mt-1 text-lg font-bold text-slate-900 dark:text-slate-100">
+                      {selectedClient.name}
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {selectedClient.legalName} · Gerente da Conta:{' '}
+                      <span className="font-medium text-slate-700 dark:text-slate-300">
+                        {selectedClient.accountManagerName}
+                      </span>{' '}
+                      · Janela: {selectedClient.supportHours}
+                    </p>
                   </div>
-                  <h2 className="mt-1 text-lg font-bold text-slate-900 dark:text-slate-100">
-                    {selectedClient.name}
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    {selectedClient.legalName} · Gerente da Conta:{' '}
-                    <span className="font-medium text-slate-700 dark:text-slate-300">
-                      {selectedClient.accountManagerName}
-                    </span>{' '}
-                    · Janela: {selectedClient.supportHours}
-                  </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">

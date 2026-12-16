@@ -1,11 +1,14 @@
 import type {
   AppModule,
+  AppNotification,
   ClientCompany,
   ItsmWorkspaceState,
+  SupportTierModel,
   Ticket,
   UserProfile,
   UserRole,
 } from '../types/itsm';
+import { sanitizeSafeImageSrc } from './safeUrl';
 
 export const USER_ROLE_LABELS: Record<UserRole, string> = {
   master: 'Dono do Sistema (Master)',
@@ -31,6 +34,124 @@ export function isMasterOrAdmin(role: UserRole): boolean {
 
 export function isInternalStaff(role: UserRole): boolean {
   return role === 'master' || role === 'admin' || role === 'agent';
+}
+
+export function canEditSupportTierModels(role: UserRole): boolean {
+  return role === 'master' || role === 'admin';
+}
+
+export function resolveSupportTierModelsForContext(
+  state: Pick<
+    ItsmWorkspaceState,
+    'supportTierModels' | 'supportTierModelsByClient' | 'activeClientFilter' | 'clients'
+  >,
+  activeUser: Pick<UserProfile, 'role' | 'clientId'>
+): {
+  tiers: SupportTierModel[];
+  sourceScope: 'global' | 'client';
+  resolvedClientId: string | null;
+} {
+  const byClient = state.supportTierModelsByClient ?? {};
+
+  const findForClientOrMatriz = (
+    cid: string | null | undefined
+  ): { tiers: SupportTierModel[]; clientId: string } | null => {
+    if (!cid) return null;
+    if (Array.isArray(byClient[cid]) && byClient[cid].length > 0) {
+      return { tiers: byClient[cid], clientId: cid };
+    }
+    const client = state.clients.find((c) => c.id === cid);
+    if (
+      client?.parentClientId &&
+      Array.isArray(byClient[client.parentClientId]) &&
+      byClient[client.parentClientId].length > 0
+    ) {
+      return {
+        tiers: byClient[client.parentClientId],
+        clientId: client.parentClientId,
+      };
+    }
+    return null;
+  };
+
+  if (state.activeClientFilter !== 'all') {
+    const match = findForClientOrMatriz(state.activeClientFilter);
+    if (match) {
+      return {
+        tiers: match.tiers,
+        sourceScope: 'client',
+        resolvedClientId: match.clientId,
+      };
+    }
+  } else if (activeUser.role === 'admin' && activeUser.clientId) {
+    const match = findForClientOrMatriz(activeUser.clientId);
+    if (match) {
+      return {
+        tiers: match.tiers,
+        sourceScope: 'client',
+        resolvedClientId: match.clientId,
+      };
+    }
+  }
+
+  return {
+    tiers: state.supportTierModels,
+    sourceScope: 'global',
+    resolvedClientId: null,
+  };
+}
+
+export interface ContextualCompanyBranding {
+  company: ClientCompany;
+  logoUrl: string | undefined;
+  inheritedFromMatriz: ClientCompany | null;
+}
+
+/**
+ * Resolve qual empresa e qual logo devem aparecer ao lado do logo do sistema
+ * (prioriza filtro explícito de carteira; depois empresa vinculada ao usuário logado;
+ * caso uma Filial não tenha logo próprio, herda automaticamente o logo da Matriz).
+ */
+export function resolveContextualCompanyForBranding(
+  state: Pick<ItsmWorkspaceState, 'clients' | 'activeClientFilter'>,
+  activeUser: Pick<UserProfile, 'role' | 'clientId'>
+): ContextualCompanyBranding | null {
+  const targetClientId =
+    state.activeClientFilter !== 'all'
+      ? state.activeClientFilter
+      : activeUser.clientId || null;
+
+  if (!targetClientId) return null;
+
+  const company = state.clients.find((c) => c.id === targetClientId);
+  if (!company) return null;
+
+  const ownLogo = sanitizeSafeImageSrc(company.logoUrl);
+  if (ownLogo) {
+    return {
+      company,
+      logoUrl: ownLogo,
+      inheritedFromMatriz: null,
+    };
+  }
+
+  if (company.parentClientId) {
+    const matriz = state.clients.find((c) => c.id === company.parentClientId);
+    const matrizLogo = sanitizeSafeImageSrc(matriz?.logoUrl);
+    if (matriz && matrizLogo) {
+      return {
+        company,
+        logoUrl: matrizLogo,
+        inheritedFromMatriz: matriz,
+      };
+    }
+  }
+
+  return {
+    company,
+    logoUrl: undefined,
+    inheritedFromMatriz: null,
+  };
 }
 
 /**
@@ -224,6 +345,40 @@ export function scopeWorkspaceForUser(
       ? 'all'
       : state.activeClientFilter;
 
+  const scopedTierOverrides: Record<string, SupportTierModel[]> = {};
+  if (state.supportTierModelsByClient) {
+    for (const [cid, tiers] of Object.entries(state.supportTierModelsByClient)) {
+      if (scopeSet.has(cid)) {
+        scopedTierOverrides[cid] = tiers;
+      }
+    }
+  }
+
+  const scopedFeedPosts =
+    user.role === 'requester'
+      ? []
+      : state.feedPosts.filter((p) => {
+          if (user.role === 'admin' || user.role === 'agent') {
+            const author = state.users.find((u) => u.id === p.authorId);
+            if (!author) return true;
+            if (author.role === 'master') return false;
+            return !author.clientId || scopeSet.has(author.clientId);
+          }
+          return true;
+        });
+
+  const scopedNotifications = state.notifications.filter((n) => {
+    if (!n.entityId) return user.role !== 'requester';
+    if (n.module === 'tickets') return scopedTicketIds.has(n.entityId);
+    if (n.module === 'cmdb') return scopedAssetIds.has(n.entityId);
+    if (n.module === 'governance') return scopedGovIds.has(n.entityId);
+    if (n.module === 'clients') return scopeSet.has(n.entityId);
+    if (n.module === 'changes') {
+      return scopedChanges.some((c) => c.id === n.entityId);
+    }
+    return user.role !== 'requester';
+  });
+
   return {
     ...state,
     activeUserId: user.id,
@@ -243,7 +398,37 @@ export function scopeWorkspaceForUser(
     statusComponents: scopedStatusComponents,
     softwareLicenses: scopedLicenses,
     sslCertificates: scopedSsl,
+    supportTierModelsByClient: scopedTierOverrides,
+    feedPosts: scopedFeedPosts,
+    notifications: scopedNotifications,
   };
+}
+
+function mergeNotificationsScoped(
+  currentAll: AppNotification[],
+  incomingScoped: AppNotification[],
+  isNotificationInScope: (n: AppNotification) => boolean
+): AppNotification[] {
+  const outside = currentAll.filter((n) => !isNotificationInScope(n));
+  const outsideIds = new Set(outside.map((n) => n.id));
+  const readById = new Map<string, boolean>();
+  for (const n of incomingScoped) {
+    if (!outsideIds.has(n.id)) {
+      readById.set(n.id, Boolean(n.read));
+    }
+  }
+  const currentScopedIds = new Set(
+    currentAll.filter(isNotificationInScope).map((n) => n.id)
+  );
+  const updatedCurrentScoped = currentAll
+    .filter(isNotificationInScope)
+    .map((n) =>
+      readById.has(n.id) ? { ...n, read: readById.get(n.id)! } : n
+    );
+  const addedScoped = incomingScoped.filter(
+    (n) => !outsideIds.has(n.id) && !currentScopedIds.has(n.id)
+  );
+  return [...addedScoped, ...updatedCurrentScoped, ...outside].slice(0, 80);
 }
 
 function mergeByScope<T extends { id: string }>(
@@ -253,12 +438,20 @@ function mergeByScope<T extends { id: string }>(
   canAcceptNew: (item: T) => boolean
 ): T[] {
   const outsideScope = currentAll.filter((item) => !belongsToScope(item));
+  const outsideScopeIds = new Set(outsideScope.map((i) => i.id));
   const currentScopedIds = new Set(
     currentAll.filter(belongsToScope).map((i) => i.id)
   );
-  const validIncoming = incomingScoped.filter(
-    (item) => currentScopedIds.has(item.id) || canAcceptNew(item)
-  );
+  const seenIds = new Set<string>(outsideScopeIds);
+  const validIncoming: T[] = [];
+  for (const item of incomingScoped) {
+    if (!item || typeof item.id !== 'string') continue;
+    if (outsideScopeIds.has(item.id) || seenIds.has(item.id)) continue;
+    if (currentScopedIds.has(item.id) || canAcceptNew(item)) {
+      seenIds.add(item.id);
+      validIncoming.push(item);
+    }
+  }
   return [...validIncoming, ...outsideScope];
 }
 
@@ -275,6 +468,14 @@ export function mergeScopedWorkspaceUpdate(
     return {
       ...incoming,
       activeUserId: user.id,
+      clients: incoming.clients.map((c) => ({
+        ...c,
+        logoUrl: sanitizeSafeImageSrc(c.logoUrl),
+      })),
+      users: incoming.users.map((u) => ({
+        ...u,
+        avatarUrl: sanitizeSafeImageSrc(u.avatarUrl),
+      })),
     };
   }
 
@@ -284,14 +485,27 @@ export function mergeScopedWorkspaceUpdate(
   if (user.role === 'requester') {
     const scopeSet = new Set(scopeIds ?? []);
     const currentTicketMap = new Map(currentFull.tickets.map((t) => [t.id, t]));
+    const scopedTicketIds = new Set(
+      currentFull.tickets
+        .filter((t) => scopeSet.has(t.clientId) || t.requesterId === user.id)
+        .map((t) => t.id)
+    );
     const mergedTickets = mergeByScope(
       currentFull.tickets,
       incoming.tickets.map((t) => {
         const prev = currentTicketMap.get(t.id);
         if (!prev) {
+          // Novo chamado criado pelo solicitante recebe estado inicial seguro no servidor
           return {
             ...t,
-            comments: t.comments.filter((c) => !c.isInternal),
+            requesterId: user.id,
+            status: 'new' as const,
+            assigneeId: null,
+            resolvedAt: null,
+            firstRespondedAt: null,
+            relatedProblemId: null,
+            relatedChangeId: null,
+            comments: [],
           };
         }
         // Preserva notas internas e impede alteração direta de campos operacionais pelo perfil Cliente
@@ -336,12 +550,25 @@ export function mergeScopedWorkspaceUpdate(
       (t) => scopeSet.has(t.clientId) && t.requesterId === user.id
     );
 
+    const updatedTicketIds = new Set(
+      mergedTickets
+        .filter((t) => scopeSet.has(t.clientId) || t.requesterId === user.id)
+        .map((t) => t.id)
+    );
+
     return {
       ...currentFull,
       activeUserId: user.id,
       tickets: mergedTickets,
-      notifications: incoming.notifications,
-      feedPosts: incoming.feedPosts,
+      notifications: mergeNotificationsScoped(
+        currentFull.notifications,
+        incoming.notifications,
+        (n) =>
+          n.module === 'tickets' &&
+          Boolean(n.entityId) &&
+          (scopedTicketIds.has(n.entityId!) || updatedTicketIds.has(n.entityId!))
+      ),
+      feedPosts: currentFull.feedPosts,
     };
   }
 
@@ -367,6 +594,16 @@ export function mergeScopedWorkspaceUpdate(
       };
     }
     const scopeSet = new Set(scopeIds);
+    const scopedTicketIds = new Set(
+      currentFull.tickets
+        .filter((t) => scopeSet.has(t.clientId))
+        .map((t) => t.id)
+    );
+    const scopedAssetIds = new Set(
+      currentFull.assets
+        .filter((a) => Boolean(a.clientId) && scopeSet.has(a.clientId as string))
+        .map((a) => a.id)
+    );
     return {
       ...currentFull,
       activeUserId: user.id,
@@ -382,9 +619,23 @@ export function mergeScopedWorkspaceUpdate(
         (a) => Boolean(a.clientId) && scopeSet.has(a.clientId as string),
         (a) => Boolean(a.clientId) && scopeSet.has(a.clientId as string)
       ),
-      articles: incoming.articles,
-      feedPosts: incoming.feedPosts,
-      notifications: incoming.notifications,
+      feedPosts: mergeByScope(
+        currentFull.feedPosts,
+        incoming.feedPosts,
+        (p) => {
+          const author = currentFull.users.find((u) => u.id === p.authorId);
+          return Boolean(author?.clientId && scopeSet.has(author.clientId));
+        },
+        (p) => p.authorId === user.id
+      ),
+      notifications: mergeNotificationsScoped(
+        currentFull.notifications,
+        incoming.notifications,
+        (n) =>
+          (n.module === 'tickets' && Boolean(n.entityId && scopedTicketIds.has(n.entityId))) ||
+          (n.module === 'cmdb' && Boolean(n.entityId && scopedAssetIds.has(n.entityId))) ||
+          (n.module === 'clients' && Boolean(n.entityId && scopeSet.has(n.entityId)))
+      ),
     };
   }
 
@@ -392,9 +643,19 @@ export function mergeScopedWorkspaceUpdate(
   const scopeSet = new Set(scopeIds ?? []);
 
   // Permite criar novas Filiais desde que parentClientId pertença ao seu grupo Matriz
+  // e que o ID não colida com nenhuma empresa de outro tenant
+  const outsideClientIds = new Set(
+    currentFull.clients.filter((c) => !scopeSet.has(c.id)).map((c) => c.id)
+  );
   const incomingAllowedClientIds = new Set(scopeSet);
   for (const c of incoming.clients) {
-    if (c.parentClientId && scopeSet.has(c.parentClientId)) {
+    if (
+      c &&
+      typeof c.id === 'string' &&
+      !outsideClientIds.has(c.id) &&
+      c.parentClientId &&
+      scopeSet.has(c.parentClientId)
+    ) {
       incomingAllowedClientIds.add(c.id);
     }
   }
@@ -402,11 +663,12 @@ export function mergeScopedWorkspaceUpdate(
   const mergedClients = mergeByScope(
     currentFull.clients,
     incoming.clients.map((c) => {
+      const safeLogo = sanitizeSafeImageSrc(c.logoUrl);
       // Impede admin de mudar parentClientId para fora da sua Matriz
       if (!scopeSet.has(c.id) && c.parentClientId && scopeSet.has(c.parentClientId)) {
-        return { ...c, companyType: 'filial' as const };
+        return { ...c, logoUrl: safeLogo, companyType: 'filial' as const };
       }
-      return c;
+      return { ...c, logoUrl: safeLogo };
     }),
     (c) => scopeSet.has(c.id),
     (c) => Boolean(c.parentClientId && scopeSet.has(c.parentClientId))
@@ -416,21 +678,42 @@ export function mergeScopedWorkspaceUpdate(
     currentFull.users,
     incoming.users
       .filter((u) => u.role !== 'master')
-      .map((u) =>
-        u.role === 'admin' && (!u.clientId || !incomingAllowedClientIds.has(u.clientId))
-          ? { ...u, clientId: user.clientId }
-          : u
-      ),
+      .map((u) => {
+        const safeAvatar = sanitizeSafeImageSrc(u.avatarUrl);
+        if (
+          u.role === 'admin' &&
+          (!u.clientId || !incomingAllowedClientIds.has(u.clientId))
+        ) {
+          return { ...u, avatarUrl: safeAvatar, clientId: user.clientId };
+        }
+        return { ...u, avatarUrl: safeAvatar };
+      }),
     (u) => Boolean(u.clientId && scopeSet.has(u.clientId)),
     (u) =>
       u.role !== 'master' &&
       Boolean(u.clientId && incomingAllowedClientIds.has(u.clientId))
   );
 
+  const currentScopedAssets = new Set(
+    currentFull.assets
+      .filter((a) => Boolean(a.clientId) && scopeSet.has(a.clientId as string))
+      .map((a) => a.id)
+  );
+  const scopedTicketIds = new Set(
+    currentFull.tickets
+      .filter((t) => scopeSet.has(t.clientId))
+      .map((t) => t.id)
+  );
+  const safeActiveClientFilter =
+    incoming.activeClientFilter === 'all' ||
+    incomingAllowedClientIds.has(incoming.activeClientFilter)
+      ? incoming.activeClientFilter
+      : 'all';
+
   return {
     ...currentFull,
     activeUserId: user.id,
-    activeClientFilter: incoming.activeClientFilter,
+    activeClientFilter: safeActiveClientFilter,
     shiftStartedAt: incoming.shiftStartedAt,
     shiftAccumulatedSeconds: incoming.shiftAccumulatedSeconds,
     clients: mergedClients,
@@ -447,20 +730,19 @@ export function mergeScopedWorkspaceUpdate(
       (t) => scopeSet.has(t.clientId),
       (t) => incomingAllowedClientIds.has(t.clientId)
     ),
-    assets: (() => {
-      const mergedAssets = mergeByScope(
-        currentFull.assets,
-        incoming.assets,
-        (a) => Boolean(a.clientId) && scopeSet.has(a.clientId as string),
-        (a) => Boolean(a.clientId) && incomingAllowedClientIds.has(a.clientId as string)
-      );
-      return mergedAssets;
-    })(),
+    assets: mergeByScope(
+      currentFull.assets,
+      incoming.assets,
+      (a) => Boolean(a.clientId) && scopeSet.has(a.clientId as string),
+      (a) =>
+        Boolean(a.clientId) && incomingAllowedClientIds.has(a.clientId as string)
+    ),
     racks: mergeByScope(
       currentFull.racks,
       incoming.racks,
       (r) => Boolean(r.clientId) && scopeSet.has(r.clientId as string),
-      (r) => Boolean(r.clientId) && incomingAllowedClientIds.has(r.clientId as string)
+      (r) =>
+        Boolean(r.clientId) && incomingAllowedClientIds.has(r.clientId as string)
     ),
     catalog: mergeByScope(
       currentFull.catalog,
@@ -471,11 +753,6 @@ export function mergeScopedWorkspaceUpdate(
         incomingAllowedClientIds.has(item.clientId as string)
     ),
     changes: (() => {
-      const currentScopedAssets = new Set(
-        currentFull.assets
-          .filter((a) => Boolean(a.clientId) && scopeSet.has(a.clientId as string))
-          .map((a) => a.id)
-      );
       const incomingScopedAssets = new Set(
         incoming.assets
           .filter(
@@ -512,7 +789,52 @@ export function mergeScopedWorkspaceUpdate(
       (s) => scopeSet.has(s.clientId),
       (s) => incomingAllowedClientIds.has(s.clientId)
     ),
-    feedPosts: incoming.feedPosts,
-    notifications: incoming.notifications,
+    supportTierModels: currentFull.supportTierModels,
+    supportTierModelsByClient: (() => {
+      const nextMap: Record<string, SupportTierModel[]> = {
+        ...(currentFull.supportTierModelsByClient ?? {}),
+      };
+      // Remove ou atualiza apenas chaves pertencentes ao grupo Matriz+Filiais deste administrador
+      for (const cid of incomingAllowedClientIds) {
+        if (
+          incoming.supportTierModelsByClient &&
+          Array.isArray(incoming.supportTierModelsByClient[cid]) &&
+          incoming.supportTierModelsByClient[cid].length > 0
+        ) {
+          nextMap[cid] = incoming.supportTierModelsByClient[cid];
+        } else if (
+          incoming.supportTierModelsByClient &&
+          !Object.prototype.hasOwnProperty.call(
+            incoming.supportTierModelsByClient,
+            cid
+          )
+        ) {
+          delete nextMap[cid];
+        }
+      }
+      return nextMap;
+    })(),
+    feedPosts: mergeByScope(
+      currentFull.feedPosts,
+      incoming.feedPosts,
+      (p) => {
+        const author = currentFull.users.find((u) => u.id === p.authorId);
+        return Boolean(author?.clientId && scopeSet.has(author.clientId));
+      },
+      (p) => {
+        const author = mergedUsers.find((u) => u.id === p.authorId);
+        return Boolean(
+          author?.clientId && incomingAllowedClientIds.has(author.clientId)
+        );
+      }
+    ),
+    notifications: mergeNotificationsScoped(
+      currentFull.notifications,
+      incoming.notifications,
+      (n) =>
+        (n.module === 'tickets' && Boolean(n.entityId && scopedTicketIds.has(n.entityId))) ||
+        (n.module === 'cmdb' && Boolean(n.entityId && currentScopedAssets.has(n.entityId))) ||
+        (n.module === 'clients' && Boolean(n.entityId && incomingAllowedClientIds.has(n.entityId)))
+    ),
   };
 }

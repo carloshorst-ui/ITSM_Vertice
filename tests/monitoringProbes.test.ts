@@ -66,31 +66,60 @@ describe('Monitoramento, Sondas TCP/HTTP e Gerador de Manifesto', () => {
     expect(health.breaches.some((b) => b.includes('Temperatura crítica'))).toBe(true);
   });
 
-  it('valida parâmetros de sonda e bloqueia endereços reservados de metadados', () => {
-    const blocked = sanitizeProbeInput({
+  it('valida parâmetros de sonda e bloqueia endereços de metadados, loopback e redes privadas (anti-SSRF)', async () => {
+    const blockedMetadata = sanitizeProbeInput({
       probeType: 'http',
       host: '169.254.169.254',
       port: 80,
     });
-    expect(blocked.ok).toBe(false);
+    expect(blockedMetadata.ok).toBe(false);
 
-    const invalidPort = sanitizeProbeInput({
-      probeType: 'tcp',
-      host: '127.0.0.1',
-      port: 70000,
-    });
-    expect(invalidPort.ok).toBe(false);
-
-    const valid = sanitizeProbeInput({
+    const blockedLoopback = sanitizeProbeInput({
       probeType: 'tcp',
       host: '127.0.0.1',
       port: 3000,
     });
-    expect(valid.ok).toBe(true);
-    expect(valid.normalized?.port).toBe(3000);
+    expect(blockedLoopback.ok).toBe(false);
+
+    const blockedPrivate = sanitizeProbeInput({
+      probeType: 'tcp',
+      host: '10.24.0.1',
+      port: 443,
+    });
+    expect(blockedPrivate.ok).toBe(false);
+
+    const blockedIpv6Mapped = sanitizeProbeInput({
+      probeType: 'http',
+      host: '::ffff:127.0.0.1',
+      port: 80,
+    });
+    expect(blockedIpv6Mapped.ok).toBe(false);
+
+    const blockedExecution = await executeReachabilityProbe({
+      probeType: 'http',
+      host: 'localhost',
+      port: 3000,
+    });
+    expect(blockedExecution.reachable).toBe(false);
+    expect(blockedExecution.errorCode).toBe('ERR_SSRF_BLOCKED');
+
+    const invalidPort = sanitizeProbeInput({
+      probeType: 'tcp',
+      host: '200.142.19.10',
+      port: 70000,
+    });
+    expect(invalidPort.ok).toBe(false);
+
+    const validPublic = sanitizeProbeInput({
+      probeType: 'https',
+      host: 'erp.bandeiranteslog.com.br',
+      port: 443,
+    });
+    expect(validPublic.ok).toBe(true);
+    expect(validPublic.normalized?.port).toBe(443);
   });
 
-  it('executa sonda TCP real contra socket local ativo e atualiza workspace', async () => {
+  it('executa sonda TCP real contra socket local ativo no modo de teste unitário e atualiza workspace', async () => {
     const server = net.createServer((socket) => socket.end());
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const addr = server.address() as net.AddressInfo;
@@ -99,14 +128,17 @@ describe('Monitoramento, Sondas TCP/HTTP e Gerador de Manifesto', () => {
       const seed = createInitialSeedState();
       const targetAsset = seed.assets[0];
 
-      const onlineProbe = await executeReachabilityProbe({
-        assetId: targetAsset.id,
-        assetTag: targetAsset.tag,
-        probeType: 'tcp',
-        host: '127.0.0.1',
-        port: addr.port,
-        timeoutMs: 1500,
-      });
+      const onlineProbe = await executeReachabilityProbe(
+        {
+          assetId: targetAsset.id,
+          assetTag: targetAsset.tag,
+          probeType: 'tcp',
+          host: '127.0.0.1',
+          port: addr.port,
+          timeoutMs: 1500,
+        },
+        { allowPrivateTargets: true }
+      );
 
       expect(onlineProbe.reachable).toBe(true);
       expect(onlineProbe.status).toBe('online');

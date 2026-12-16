@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
+import type http from 'node:http';
 import type { CookieOptions, Request, Response } from 'express';
 import type { ItsmWorkspaceState, UserProfile } from '../src/types/itsm.ts';
 
 export const APP_SESSION_COOKIE = 'vertice_app_session';
 const SESSION_SECRET =
   process.env['SESSION_SECRET'] || crypto.randomBytes(32).toString('hex');
+const MAX_APP_SESSIONS = 5000;
 
 export interface AppAuthSession {
   sessionId: string;
@@ -26,7 +28,9 @@ function signToken(sessionId: string): string {
 
 function verifySignedToken(raw: string | undefined): string | null {
   if (!raw || !raw.includes('.')) return null;
-  const [sid, sig] = raw.split('.');
+  const parts = raw.split('.');
+  if (parts.length !== 2) return null;
+  const [sid, sig] = parts;
   if (!sid || !sig) return null;
   const expected = crypto
     .createHmac('sha256', SESSION_SECRET)
@@ -38,10 +42,25 @@ function verifySignedToken(raw: string | undefined): string | null {
   return sid;
 }
 
+function pruneExpiredSessions(): void {
+  const now = Date.now();
+  for (const [key, entry] of sessionStore.entries()) {
+    if (entry.expiresAt <= now) {
+      sessionStore.delete(key);
+    }
+  }
+  while (sessionStore.size >= MAX_APP_SESSIONS) {
+    const oldestKey = sessionStore.keys().next().value;
+    if (!oldestKey) break;
+    sessionStore.delete(oldestKey);
+  }
+}
+
 export function createAppSession(
   userId: string,
   authMethod: AppAuthSession['authMethod'] = 'session'
 ): { cookieValue: string; session: AppAuthSession } {
+  pruneExpiredSessions();
   const sessionId = crypto.randomBytes(24).toString('hex');
   const session: AppAuthSession = {
     sessionId,
@@ -57,15 +76,10 @@ export function createAppSession(
   };
 }
 
-export function resolveAppSession(req: Request): AppAuthSession | null {
-  const cookieRaw = req.cookies?.[APP_SESSION_COOKIE] as string | undefined;
-  const authHeader = req.headers.authorization;
-  const bearerRaw =
-    typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
-      ? authHeader.slice(7).trim()
-      : undefined;
-
-  const sid = verifySignedToken(bearerRaw || cookieRaw);
+export function resolveSessionByRawToken(
+  rawToken: string | undefined
+): AppAuthSession | null {
+  const sid = verifySignedToken(rawToken);
   if (!sid) return null;
   const found = sessionStore.get(sid);
   if (!found) return null;
@@ -74,6 +88,55 @@ export function resolveAppSession(req: Request): AppAuthSession | null {
     return null;
   }
   return found;
+}
+
+export function parseCookieHeader(
+  cookieHeader: string | undefined
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+export function resolveAppSessionFromUpgradeReq(
+  req: http.IncomingMessage
+): AppAuthSession | null {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  return resolveSessionByRawToken(cookies[APP_SESSION_COOKIE]);
+}
+
+export function resolveAppSession(req: Request): AppAuthSession | null {
+  const cookieRaw = req.cookies?.[APP_SESSION_COOKIE] as string | undefined;
+  const authHeader = req.headers.authorization;
+  const bearerRaw =
+    typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : undefined;
+
+  return resolveSessionByRawToken(bearerRaw || cookieRaw);
+}
+
+export function revokeUserSessions(
+  userId: string,
+  exceptSessionId?: string
+): void {
+  for (const [sid, session] of sessionStore.entries()) {
+    if (session.userId === userId && sid !== exceptSessionId) {
+      sessionStore.delete(sid);
+    }
+  }
 }
 
 export function destroyAppSession(req: Request): void {

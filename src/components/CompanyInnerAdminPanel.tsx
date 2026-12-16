@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Building2,
@@ -37,6 +37,11 @@ import {
   formatCurrencyBrl,
 } from '../utils/itil';
 import { UserAvatar } from './UserAvatar';
+import {
+  CompanyLogoMark,
+  CompanyLogoUploader,
+  resolveCompanyLogoSrc,
+} from './CompanyLogo';
 
 interface CompanyInnerAdminPanelProps {
   client: ClientCompany;
@@ -54,6 +59,7 @@ export function CompanyInnerAdminPanel({
   const {
     state,
     passwordStatusByUserId,
+    setActiveClientFilter,
     updateClientCompany,
     createClientContract,
     updateClientContract,
@@ -74,6 +80,23 @@ export function CompanyInnerAdminPanel({
 
   // Dados cadastrais da empresa
   const [profileDraft, setProfileDraft] = useState<ClientCompany>(client);
+
+  useEffect(() => {
+    setProfileDraft((prev) =>
+      prev.id === client.id
+        ? { ...prev, logoUrl: client.logoUrl, serviceTier: client.serviceTier }
+        : client
+    );
+  }, [client]);
+
+  const parentMatriz = useMemo(
+    () =>
+      client.parentClientId
+        ? state.clients.find((m) => m.id === client.parentClientId) ?? null
+        : null,
+    [state.clients, client.parentClientId]
+  );
+  const resolvedLogoSrc = resolveCompanyLogoSrc(client, state.clients);
 
   // Contratos da empresa
   const companyContracts = useMemo(
@@ -316,16 +339,34 @@ export function CompanyInnerAdminPanel({
           </span>
         </div>
 
-        <div>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-            {client.name}
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {client.companyType === 'filial'
-              ? `Filial (${state.clients.find((m) => m.id === client.parentClientId)?.name ?? 'Matriz'})`
-              : 'Unidade Matriz'}{' '}
-            · {client.legalName} · {client.serviceTier} · Gerente: {client.accountManagerName} · {client.supportHours}
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <CompanyLogoMark
+              company={client}
+              logoSrc={resolvedLogoSrc}
+              size="lg"
+            />
+            <div className="min-w-0">
+              <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
+                {client.name}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                {client.companyType === 'filial'
+                  ? `Filial (${parentMatriz?.name ?? 'Matriz'})`
+                  : 'Unidade Matriz'}{' '}
+                · {client.legalName} · {client.serviceTier} · Gerente: {client.accountManagerName} · {client.supportHours}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setTab('profile')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+          >
+            <Building2 className="w-3.5 h-3.5 text-sky-600" />
+            {client.logoUrl ? 'Alterar Logo & Cadastro' : 'Adicionar Logo da Empresa'}
+          </button>
         </div>
       </div>
 
@@ -1413,6 +1454,33 @@ export function CompanyInnerAdminPanel({
         {/* 5. DADOS CADASTRAIS DA EMPRESA */}
         {tab === 'profile' && (
           <form onSubmit={handleSaveProfile} className="space-y-4 text-xs">
+            <CompanyLogoUploader
+              companyName={profileDraft.name}
+              companyCode={profileDraft.code}
+              value={profileDraft.logoUrl}
+              inheritedLogoUrl={parentMatriz?.logoUrl}
+              inheritedFromName={parentMatriz?.name}
+              isActiveInHeader={state.activeClientFilter === client.id}
+              onActivateInHeader={() => {
+                setActiveClientFilter(client.id);
+                onFeedback(
+                  `Contexto de ${client.name} ativado no cabeçalho ao lado do logo do sistema.`
+                );
+              }}
+              onChange={(nextLogoUrl) => {
+                setProfileDraft((prev) => ({ ...prev, logoUrl: nextLogoUrl }));
+                updateClientCompany(client.id, { logoUrl: nextLogoUrl });
+                if (nextLogoUrl && state.activeClientFilter === 'all') {
+                  setActiveClientFilter(client.id);
+                }
+                onFeedback(
+                  nextLogoUrl
+                    ? `Logo de ${client.name} atualizado e exibido ao lado do logo do sistema.`
+                    : `Logo próprio de ${client.name} removido.`
+                );
+              }}
+            />
+
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <label className="space-y-1">
                 <span className="text-slate-500">Nome Fantasia</span>

@@ -5,9 +5,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createInitialSeedState } from '../src/data/seedData';
 import {
   canAccessModule,
+  canEditSupportTierModels,
   getDefaultModuleForRole,
   mergeScopedWorkspaceUpdate,
   resolveCompanyScopeIds,
+  resolveContextualCompanyForBranding,
+  resolveSupportTierModelsForContext,
   scopeWorkspaceForUser,
 } from '../src/utils/rbac';
 
@@ -252,6 +255,135 @@ describe('Autenticação, RBAC Multi-Perfil e Hierarquia Matriz/Filiais', () => 
     expect(
       updatedTicket.comments.some((c) => c.id === 'cmt-req-forged-internal')
     ).toBe(false);
+  });
+
+  it('permite edição do modelo N1/N2/N3 pelo Master e pelo Administrador da própria empresa sem vazar ou sobrescrever outras empresas', () => {
+    const seed = createInitialSeedState();
+    expect(canEditSupportTierModels('master')).toBe(true);
+    expect(canEditSupportTierModels('admin')).toBe(true);
+    expect(canEditSupportTierModels('agent')).toBe(false);
+    expect(canEditSupportTierModels('requester')).toBe(false);
+
+    const master = seed.users.find((u) => u.role === 'master')!;
+    const adminBandeirantes = seed.users.find(
+      (u) => u.role === 'admin' && u.clientId === 'cli-bandeirantes'
+    )!;
+    const agent = seed.users.find((u) => u.role === 'agent')!;
+
+    // Admin tenta alterar modelo global e injetar override para outra empresa + sua própria Matriz
+    const customBandeirantesTiers = seed.supportTierModels.map((t, i) =>
+      i === 0 ? { ...t, title: 'N1 · Triagem Logística Bandeirantes' } : t
+    );
+    const tamperedByAdmin = {
+      ...seed,
+      supportTierModels: seed.supportTierModels.map((t, i) =>
+        i === 0 ? { ...t, title: 'TENTATIVA GLOBAL INDEVIDA' } : t
+      ),
+      supportTierModelsByClient: {
+        'cli-bandeirantes': customBandeirantesTiers,
+        'cli-vidaplus': customBandeirantesTiers,
+      },
+    };
+
+    const mergedAdmin = mergeScopedWorkspaceUpdate(
+      seed,
+      tamperedByAdmin,
+      adminBandeirantes
+    );
+
+    // Modelo global permanece protegido e só é alterável pelo Master
+    expect(mergedAdmin.supportTierModels[0].title).toBe(
+      seed.supportTierModels[0].title
+    );
+    // Override para sua própria Matriz foi salvo
+    expect(
+      mergedAdmin.supportTierModelsByClient?.['cli-bandeirantes']?.[0].title
+    ).toBe('N1 · Triagem Logística Bandeirantes');
+    // Override para outra empresa foi bloqueado
+    expect(
+      mergedAdmin.supportTierModelsByClient?.['cli-vidaplus']
+    ).toBeUndefined();
+
+    // Filial herda o modelo customizado da Matriz
+    const resolvedForFilial = resolveSupportTierModelsForContext(
+      {
+        ...mergedAdmin,
+        activeClientFilter: 'cli-bandeirantes-rj',
+      },
+      master
+    );
+    expect(resolvedForFilial.sourceScope).toBe('client');
+    expect(resolvedForFilial.tiers[0].title).toBe(
+      'N1 · Triagem Logística Bandeirantes'
+    );
+
+    // Técnico não pode alterar modelos de suporte nem global nem por empresa
+    const mergedAgent = mergeScopedWorkspaceUpdate(seed, tamperedByAdmin, agent);
+    expect(mergedAgent.supportTierModels[0].title).toBe(
+      seed.supportTierModels[0].title
+    );
+    expect(
+      mergedAgent.supportTierModelsByClient?.['cli-bandeirantes']
+    ).toBeUndefined();
+  });
+
+  it('resolve branding contextual com herança de logo Matriz -> Filial e respeita isolamento RBAC ao editar logo', () => {
+    const seed = createInitialSeedState();
+    const master = seed.users.find((u) => u.role === 'master')!;
+    const adminBandeirantes = seed.users.find(
+      (u) => u.role === 'admin' && u.clientId === 'cli-bandeirantes'
+    )!;
+    const filialRequester = seed.users.find((u) => u.id === 'usr-filial-rj')!;
+
+    // Admin atualiza logo da sua Matriz e tenta adulterar logo de outro cliente
+    const logoBandeirantes = 'data:image/png;base64,AAAABBBB';
+    const incomingWithLogos = {
+      ...seed,
+      clients: seed.clients.map((c) => {
+        if (c.id === 'cli-bandeirantes') {
+          return { ...c, logoUrl: logoBandeirantes };
+        }
+        if (c.id === 'cli-vidaplus') {
+          return { ...c, logoUrl: 'https://evil.example/logo.png' };
+        }
+        return c;
+      }),
+    };
+
+    const merged = mergeScopedWorkspaceUpdate(
+      seed,
+      incomingWithLogos,
+      adminBandeirantes
+    );
+    expect(
+      merged.clients.find((c) => c.id === 'cli-bandeirantes')?.logoUrl
+    ).toBe(logoBandeirantes);
+    expect(
+      merged.clients.find((c) => c.id === 'cli-vidaplus')?.logoUrl
+    ).toBeUndefined();
+
+    // Solicitante da Filial RJ herda o logo da Matriz Bandeirantes quando a Filial não tem logo próprio
+    const filialBranding = resolveContextualCompanyForBranding(
+      { ...merged, activeClientFilter: 'all' },
+      filialRequester
+    );
+    expect(filialBranding?.company.id).toBe('cli-bandeirantes-rj');
+    expect(filialBranding?.logoUrl).toBe(logoBandeirantes);
+    expect(filialBranding?.inheritedFromMatriz?.id).toBe('cli-bandeirantes');
+
+    // Master sem filtro não força empresa; com filtro exibe o logo da empresa selecionada
+    expect(
+      resolveContextualCompanyForBranding(
+        { ...merged, activeClientFilter: 'all' },
+        master
+      )
+    ).toBeNull();
+
+    const masterFiltered = resolveContextualCompanyForBranding(
+      { ...merged, activeClientFilter: 'cli-bandeirantes' },
+      master
+    );
+    expect(masterFiltered?.logoUrl).toBe(logoBandeirantes);
   });
 });
 

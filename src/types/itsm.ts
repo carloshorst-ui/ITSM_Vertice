@@ -471,6 +471,7 @@ export interface ClientCompany {
   legalName: string;
   cnpj: string;
   segment: string;
+  logoUrl?: string;
   companyType?: CompanyBranchType;
   parentClientId?: string | null;
   serviceTier: ServiceTierLevel;
@@ -820,6 +821,25 @@ export interface ChatOpsConnector {
   lastEventAt?: string | null;
 }
 
+export interface SupportTierModel {
+  id: string;
+  code: string;
+  level: 'N1' | 'N2' | 'N3';
+  tierTag: string;
+  title: string;
+  groupId: string;
+  slaTarget: string;
+  description: string;
+  scopeItems: string[];
+  actionLabel: string;
+  targetModule: AppModule;
+  imageSrc: string;
+  imageAlt: string;
+  accentColor: 'emerald' | 'cyan' | 'violet' | 'amber' | 'indigo';
+  updatedAt?: string;
+  updatedByName?: string;
+}
+
 export interface AppNotification {
   id: string;
   title: string;
@@ -862,6 +882,8 @@ export interface ItsmWorkspaceState {
   onCallShifts: OnCallShift[];
   statusComponents: StatusServiceComponent[];
   chatOpsConnectors: ChatOpsConnector[];
+  supportTierModels: SupportTierModel[];
+  supportTierModelsByClient?: Record<string, SupportTierModel[]>;
   notifications: AppNotification[];
 }
 

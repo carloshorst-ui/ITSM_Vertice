@@ -82,7 +82,13 @@ export function hasMasterCredential(users: UserProfile[]): boolean {
   if (getEnvMasterPassword()) return true;
   const store = loadStore();
   const masterIds = users.filter((u) => u.role === 'master').map((u) => u.id);
-  return masterIds.some((id) => Boolean(store.records[id]?.passwordHash));
+  if (masterIds.some((id) => Boolean(store.records[id]?.passwordHash))) {
+    return true;
+  }
+  return Boolean(
+    store.masterClaimedAt &&
+      Object.values(store.records).some((r) => Boolean(r.passwordHash))
+  );
 }
 
 export function getUsersWithPasswordMap(
@@ -184,7 +190,8 @@ export function bootstrapMasterCredential(
   };
 }
 
-// Proteção simples contra força bruta em memória por e-mail
+// Proteção contra força bruta em memória por e-mail com limite de entradas
+const MAX_FAILED_ATTEMPT_ENTRIES = 5000;
 const failedAttempts = new Map<string, { count: number; lockedUntil: number }>();
 
 export function verifyUserCredentials(
@@ -242,12 +249,25 @@ export function verifyUserCredentials(
 }
 
 function recordFailure(emailKey: string): void {
+  const now = Date.now();
+  if (failedAttempts.size >= MAX_FAILED_ATTEMPT_ENTRIES) {
+    for (const [k, v] of failedAttempts.entries()) {
+      if (v.lockedUntil > 0 && v.lockedUntil <= now) {
+        failedAttempts.delete(k);
+      }
+    }
+    while (failedAttempts.size >= MAX_FAILED_ATTEMPT_ENTRIES) {
+      const oldest = failedAttempts.keys().next().value;
+      if (!oldest) break;
+      failedAttempts.delete(oldest);
+    }
+  }
   const prev = failedAttempts.get(emailKey);
   const nextCount = (prev?.count ?? 0) + 1;
   if (nextCount >= 6) {
     failedAttempts.set(emailKey, {
       count: nextCount,
-      lockedUntil: Date.now() + 3 * 60 * 1000,
+      lockedUntil: now + 3 * 60 * 1000,
     });
   } else {
     failedAttempts.set(emailKey, {
