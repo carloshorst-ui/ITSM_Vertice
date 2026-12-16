@@ -840,6 +840,95 @@ export interface SupportTierModel {
   updatedByName?: string;
 }
 
+export type IntegrationCategory = 'pabx' | 'crm' | 'webhook_api';
+
+export type IntegrationProvider =
+  | 'Net2Phone'
+  | 'GoTo Connect'
+  | '3CX / SIP'
+  | 'Twilio Voice'
+  | 'HubSpot'
+  | 'Salesforce'
+  | 'Pipedrive'
+  | 'RD Station'
+  | 'Zoho CRM'
+  | 'Bitrix24'
+  | 'Webhook Customizado';
+
+export type IntegrationAuthMode =
+  | 'bearer_token'
+  | 'oauth2_client_credentials'
+  | 'api_key_header'
+  | 'hmac_sha256'
+  | 'basic_auth';
+
+export type IntegrationStatus = 'connected' | 'ready' | 'paused' | 'error';
+
+export interface IntegrationFieldMapping {
+  id: string;
+  sourceField: string;
+  targetField: string;
+  required?: boolean;
+}
+
+export interface IntegrationFeaturesConfig {
+  screenPopCallerId?: boolean;
+  autoTicketOnMissedCall?: boolean;
+  callRecordingLink?: boolean;
+  syncCompanyAndContacts?: boolean;
+  escalateDealToTicket?: boolean;
+  syncTicketStatusToCrm?: boolean;
+}
+
+export interface ExternalIntegrationConnector {
+  id: string;
+  code: string;
+  name: string;
+  provider: IntegrationProvider;
+  providerSlug: string;
+  category: IntegrationCategory;
+  clientId: string | null;
+  status: IntegrationStatus;
+  enabled: boolean;
+  baseApiUrl: string;
+  webhookPath: string;
+  accountOrTenantId: string;
+  authMode: IntegrationAuthMode;
+  secretEnvKey: string;
+  syncDirection: 'inbound' | 'outbound' | 'bidirectional';
+  features: IntegrationFeaturesConfig;
+  defaultTicketPriority: PriorityLevel;
+  defaultGroupId: string;
+  fieldMappings: IntegrationFieldMapping[];
+  lastTestAt: string | null;
+  lastTestStatus: 'ok' | 'warning' | 'error' | null;
+  lastTestMessage: string | null;
+  lastEventAt: string | null;
+  eventsProcessedCount: number;
+  notes: string;
+  updatedAt: string;
+  updatedByName?: string;
+}
+
+export interface IntegrationEventLog {
+  id: string;
+  connectorId: string;
+  connectorName: string;
+  provider: IntegrationProvider;
+  category: IntegrationCategory;
+  direction: 'inbound' | 'outbound' | 'test';
+  eventType: string;
+  status: 'success' | 'warning' | 'error';
+  summary: string;
+  callerOrContact?: string;
+  durationSeconds?: number;
+  linkedTicketId?: string | null;
+  linkedTicketCode?: string | null;
+  clientId?: string | null;
+  latencyMs?: number;
+  timestamp: string;
+}
+
 export interface AppNotification {
   id: string;
   title: string;
@@ -882,6 +971,8 @@ export interface ItsmWorkspaceState {
   onCallShifts: OnCallShift[];
   statusComponents: StatusServiceComponent[];
   chatOpsConnectors: ChatOpsConnector[];
+  externalIntegrations: ExternalIntegrationConnector[];
+  integrationLogs: IntegrationEventLog[];
   supportTierModels: SupportTierModel[];
   supportTierModelsByClient?: Record<string, SupportTierModel[]>;
   notifications: AppNotification[];

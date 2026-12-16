@@ -393,11 +393,11 @@ export function CompanyLogoUploader({
             Prévia ao Lado do Logo do Sistema
           </div>
 
-          <div className="rounded-xl border border-cyan-500/30 bg-[#0A1D42] px-3 py-2.5 shadow-[0_0_20px_-10px_rgba(34,211,238,0.45)] flex items-center gap-2.5 min-w-0">
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-cyan-400 to-indigo-600 flex items-center justify-center text-white font-display font-bold text-sm shrink-0 shadow-[0_0_12px_-2px_rgba(34,211,238,0.7)]">
+          <div className="rounded-xl border border-[#18262C] bg-[#080E11] px-3 py-2.5 flex items-center gap-2.5 min-w-0">
+            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#34D399] to-[#059669] flex items-center justify-center text-white font-display font-bold text-sm shrink-0">
               V
             </div>
-            <span className="h-5 w-px bg-white/20 shrink-0" aria-hidden="true" />
+            <span className="h-5 w-px bg-white/15 shrink-0" aria-hidden="true" />
             <CompanyLogoMark
               company={{
                 name: displayCompanyName,
@@ -412,7 +412,7 @@ export function CompanyLogoUploader({
               <div className="font-display text-xs font-bold tracking-tight text-white truncate">
                 Vértice ITSM
               </div>
-              <div className="text-[10px] text-cyan-200/85 truncate">
+              <div className="text-[10px] text-slate-400 truncate">
                 {displayCompanyName}
               </div>
             </div>

@@ -260,6 +260,12 @@ export function scopeWorkspaceForUser(
     return {
       ...state,
       activeUserId: user.id,
+      ...(user.role === 'master'
+        ? {}
+        : {
+            externalIntegrations: [],
+            integrationLogs: [],
+          }),
     };
   }
 
@@ -379,6 +385,19 @@ export function scopeWorkspaceForUser(
     return user.role !== 'requester';
   });
 
+  const scopedIntegrations =
+    user.role === 'admin'
+      ? (state.externalIntegrations ?? []).filter(
+          (i) => !i.clientId || scopeSet.has(i.clientId)
+        )
+      : [];
+  const scopedIntegrationLogs =
+    user.role === 'admin'
+      ? (state.integrationLogs ?? []).filter(
+          (l) => !l.clientId || scopeSet.has(l.clientId)
+        )
+      : [];
+
   return {
     ...state,
     activeUserId: user.id,
@@ -398,6 +417,8 @@ export function scopeWorkspaceForUser(
     statusComponents: scopedStatusComponents,
     softwareLicenses: scopedLicenses,
     sslCertificates: scopedSsl,
+    externalIntegrations: scopedIntegrations,
+    integrationLogs: scopedIntegrationLogs,
     supportTierModelsByClient: scopedTierOverrides,
     feedPosts: scopedFeedPosts,
     notifications: scopedNotifications,
@@ -568,6 +589,8 @@ export function mergeScopedWorkspaceUpdate(
           Boolean(n.entityId) &&
           (scopedTicketIds.has(n.entityId!) || updatedTicketIds.has(n.entityId!))
       ),
+      externalIntegrations: currentFull.externalIntegrations,
+      integrationLogs: currentFull.integrationLogs,
       feedPosts: currentFull.feedPosts,
     };
   }
@@ -636,6 +659,8 @@ export function mergeScopedWorkspaceUpdate(
           (n.module === 'cmdb' && Boolean(n.entityId && scopedAssetIds.has(n.entityId))) ||
           (n.module === 'clients' && Boolean(n.entityId && scopeSet.has(n.entityId)))
       ),
+      externalIntegrations: currentFull.externalIntegrations,
+      integrationLogs: currentFull.integrationLogs,
     };
   }
 
@@ -836,5 +861,21 @@ export function mergeScopedWorkspaceUpdate(
         (n.module === 'cmdb' && Boolean(n.entityId && currentScopedAssets.has(n.entityId))) ||
         (n.module === 'clients' && Boolean(n.entityId && incomingAllowedClientIds.has(n.entityId)))
     ),
+    externalIntegrations: mergeByScope(
+      currentFull.externalIntegrations ?? [],
+      incoming.externalIntegrations ?? [],
+      (item) => Boolean(item.clientId) && scopeSet.has(item.clientId as string),
+      (item) =>
+        Boolean(item.clientId) &&
+        incomingAllowedClientIds.has(item.clientId as string)
+    ),
+    integrationLogs: mergeByScope(
+      currentFull.integrationLogs ?? [],
+      incoming.integrationLogs ?? [],
+      (item) => Boolean(item.clientId) && scopeSet.has(item.clientId as string),
+      (item) =>
+        Boolean(item.clientId) &&
+        incomingAllowedClientIds.has(item.clientId as string)
+    ).slice(0, 120),
   };
 }

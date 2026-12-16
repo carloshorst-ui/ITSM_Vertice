@@ -63,6 +63,11 @@ import {
   executeReachabilityProbe,
   sanitizeProbeInput,
 } from './server/monitoringProbes.ts';
+import {
+  getIntegrationSecretReadiness,
+  processIntegrationWebhookInState,
+  runConnectorHealthCheck,
+} from './server/integrations.ts';
 import { RealtimeHub } from './server/realtime.ts';
 import { createInitialSeedState } from './src/data/seedData.ts';
 import {
@@ -1409,6 +1414,232 @@ app.get('/api/monitoring/manifest/:assetId', (req, res) => {
     return;
   }
   res.json({ ok: true, ...manifest });
+});
+
+// ============================================================================
+// INTEGRAÇÕES EXTERNAS: PABX (NET2PHONE, GOTO CONNECT) & CRMS COMERCIAIS
+// ============================================================================
+app.get('/api/integrations/secret-status', (req, res) => {
+  const state = loadWorkspaceState();
+  const auth = requireAuthenticatedUser(req, res, state);
+  if (!auth) return;
+
+  const roleCheck = assertRole(auth.user, ['master', 'admin']);
+  if (!roleCheck.ok) {
+    res.status(403).json({ error: roleCheck.error });
+    return;
+  }
+
+  const scopeIds = resolveCompanyScopeIds(auth.user, state.clients);
+  const scopeSet = scopeIds !== null ? new Set(scopeIds) : null;
+  const visibleConnectors = (state.externalIntegrations ?? []).filter(
+    (item) => !scopeSet || !item.clientId || scopeSet.has(item.clientId)
+  );
+  const envKeys = visibleConnectors.map((c) => c.secretEnvKey).filter(Boolean);
+
+  res.json({
+    ok: true,
+    configuredByEnvKey: getIntegrationSecretReadiness(envKeys),
+  });
+});
+
+app.post('/api/integrations/:id/test', async (req, res) => {
+  if (!isAllowedBrowserOrigin(req)) {
+    res.status(403).json({ error: 'Origem não autorizada.' });
+    return;
+  }
+  const state = loadWorkspaceState();
+  const auth = requireAuthenticatedUser(req, res, state);
+  if (!auth) return;
+
+  const roleCheck = assertRole(auth.user, ['master', 'admin']);
+  if (!roleCheck.ok) {
+    res.status(403).json({ error: roleCheck.error });
+    return;
+  }
+
+  const connector = (state.externalIntegrations ?? []).find(
+    (c) => c.id === req.params.id
+  );
+  if (!connector) {
+    res.status(404).json({ error: 'Conector de integração não localizado.' });
+    return;
+  }
+
+  const scopeIds = resolveCompanyScopeIds(auth.user, state.clients);
+  if (scopeIds !== null && connector.clientId && !scopeIds.includes(connector.clientId)) {
+    res.status(403).json({ error: 'Conector pertence a outra empresa fora do seu escopo.' });
+    return;
+  }
+
+  const outcome = await runConnectorHealthCheck(connector);
+  const canPersistConnector =
+    auth.user.role === 'master' ||
+    (scopeIds !== null &&
+      connector.clientId !== null &&
+      scopeIds.includes(connector.clientId));
+
+  if (!canPersistConnector) {
+    res.json({
+      ok: outcome.ok,
+      status: outcome.status,
+      message: outcome.message,
+      latencyMs: outcome.latencyMs,
+      secretConfigured: outcome.secretConfigured,
+      httpStatus: outcome.httpStatus,
+      logEntry: outcome.logEntry,
+    });
+    return;
+  }
+
+  const nowIso = outcome.logEntry.timestamp;
+  const nextState: ItsmWorkspaceState = {
+    ...state,
+    externalIntegrations: (state.externalIntegrations ?? []).map((item) =>
+      item.id === connector.id
+        ? {
+            ...item,
+            lastTestAt: nowIso,
+            lastTestStatus: outcome.status,
+            lastTestMessage: outcome.message,
+            status:
+              outcome.status === 'error'
+                ? 'error'
+                : item.enabled
+                  ? 'connected'
+                  : 'ready',
+            updatedAt: nowIso,
+            updatedByName: auth.user.name,
+          }
+        : item
+    ),
+    integrationLogs: [outcome.logEntry, ...(state.integrationLogs ?? [])].slice(
+      0,
+      120
+    ),
+  };
+
+  const revision = saveWorkspaceState(nextState);
+  realtimeHub?.broadcast({
+    type: 'workspace:updated',
+    revision,
+    updatedByUserId: auth.user.id,
+    summary: `Teste de conector ${connector.provider}: ${outcome.status.toUpperCase()}`,
+  });
+
+  res.json({
+    ok: outcome.ok,
+    status: outcome.status,
+    message: outcome.message,
+    latencyMs: outcome.latencyMs,
+    secretConfigured: outcome.secretConfigured,
+    httpStatus: outcome.httpStatus,
+    logEntry: outcome.logEntry,
+    state: scopeWorkspaceForUser(nextState, auth.user),
+    revision,
+  });
+});
+
+app.post('/api/integrations/webhook/:providerSlug', (req, res) => {
+  const validWebhookKey = hasValidWebhookKey(req);
+  const state = loadWorkspaceState();
+  let browserAuth: { user: UserProfile } | null = null;
+
+  if (!validWebhookKey) {
+    if (!isAllowedBrowserOrigin(req)) {
+      res.status(403).json({ error: 'Origem não autorizada para webhook.' });
+      return;
+    }
+    const auth = requireAuthenticatedUser(req, res, state);
+    if (!auth) return;
+    const roleCheck = assertRole(auth.user, ['master', 'admin']);
+    if (!roleCheck.ok) {
+      res.status(403).json({ error: roleCheck.error });
+      return;
+    }
+    browserAuth = { user: auth.user };
+  }
+
+  const slug = String(req.params.providerSlug || '').trim().toLowerCase();
+  const body = (req.body || {}) as {
+    connectorId?: string;
+    eventType?: string;
+    callerNumber?: string;
+    callerEmail?: string;
+    contactName?: string;
+    companyNameOrCode?: string;
+    clientId?: string;
+    extension?: string;
+    title?: string;
+    summary?: string;
+    durationSeconds?: number;
+    recordingRef?: string;
+    externalId?: string;
+    priority?: 'P1' | 'P2' | 'P3' | 'P4';
+  };
+
+  const connectors = state.externalIntegrations ?? [];
+  const connector =
+    (body.connectorId
+      ? connectors.find((c) => c.id === body.connectorId)
+      : undefined) ||
+    connectors.find((c) => c.providerSlug.toLowerCase() === slug);
+
+  if (!connector) {
+    res.status(404).json({ error: `Nenhum conector encontrado para "${slug}".` });
+    return;
+  }
+
+  if (browserAuth) {
+    const scopeIds = resolveCompanyScopeIds(browserAuth.user, state.clients);
+    if (scopeIds !== null) {
+      if (connector.clientId && !scopeIds.includes(connector.clientId)) {
+        res.status(403).json({ error: 'Conector fora do escopo da sua empresa.' });
+        return;
+      }
+      if (body.clientId && !scopeIds.includes(body.clientId)) {
+        res.status(403).json({ error: 'Empresa de destino fora do seu escopo.' });
+        return;
+      }
+    }
+  }
+
+  if (!connector.enabled) {
+    res.status(409).json({
+      error: `Conector "${connector.name}" está pausado. Ative-o antes de processar eventos.`,
+    });
+    return;
+  }
+
+  const targetClientId =
+    body.clientId ??
+    connector.clientId ??
+    (browserAuth?.user.role === 'admin'
+      ? browserAuth.user.clientId ?? undefined
+      : undefined);
+
+  const result = processIntegrationWebhookInState(state, connector, {
+    ...body,
+    clientId: targetClientId ?? undefined,
+  });
+
+  const revision = saveWorkspaceState(result.nextState);
+  realtimeHub?.broadcast({
+    type: 'workspace:updated',
+    revision,
+    updatedByUserId: browserAuth?.user.id ?? null,
+    summary: result.notification.title,
+  });
+
+  res.status(result.createdTicket ? 201 : 200).json({
+    ok: true,
+    createdTicketCode: result.createdTicket?.code ?? null,
+    logEntry: result.logEntry,
+    revision,
+    ...(browserAuth
+      ? { state: scopeWorkspaceForUser(result.nextState, browserAuth.user) }
+      : {}),
+  });
 });
 
 // ============================================================================

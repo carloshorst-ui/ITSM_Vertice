@@ -498,7 +498,7 @@ export function MonitoringModule({
               type="button"
               disabled={batchRunning || filteredAssets.length === 0}
               onClick={handleBatchProbe}
-              className="inline-flex items-center gap-2 rounded-lg bg-gradient-to-r from-cyan-500 via-sky-500 to-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:brightness-110 disabled:opacity-60 whitespace-nowrap shadow-[0_0_20px_-6px_rgba(34,211,238,0.6)]"
+              className="inline-flex items-center gap-2 rounded-lg bg-[#10B981] hover:bg-[#059669] px-4 py-2 text-xs font-semibold text-white disabled:opacity-60 whitespace-nowrap shadow-xs"
             >
               {batchRunning ? (
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />

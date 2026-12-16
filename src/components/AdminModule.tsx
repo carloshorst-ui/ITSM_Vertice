@@ -11,6 +11,7 @@ import {
   Mail,
   MessageSquare,
   Play,
+  Plug,
   Plus,
   RotateCcw,
   Save,
@@ -54,6 +55,7 @@ import { UserAvatar } from './UserAvatar';
 import { ClientOnboardingModal } from './ClientOnboardingModal';
 import { CompanyInnerAdminPanel } from './CompanyInnerAdminPanel';
 import { CompanyLogoMark, resolveCompanyLogoSrc } from './CompanyLogo';
+import { IntegrationsHubPanel } from './admin/IntegrationsHubPanel';
 
 interface AdminModuleProps {
   onNavigateModule?: (mod: AppModule) => void;
@@ -65,6 +67,7 @@ type AdminSection =
   | 'slas'
   | 'catalog'
   | 'users_groups'
+  | 'integrations'
   | 'automation_system';
 
 export function AdminModule({ onNavigateModule }: AdminModuleProps) {
@@ -648,6 +651,11 @@ export function AdminModule({ onNavigateModule }: AdminModuleProps) {
               icon: Users,
             },
             {
+              id: 'integrations',
+              label: 'Integrações (CRM & PABX)',
+              icon: Plug,
+            },
+            {
               id: 'automation_system',
               label: 'Automações, Macros & Sistema',
               icon: Zap,
@@ -668,7 +676,7 @@ export function AdminModule({ onNavigateModule }: AdminModuleProps) {
               }}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 active
-                  ? 'bg-sky-600 text-white shadow-xs'
+                  ? 'bg-emerald-600 text-white shadow-xs'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
               }`}
             >
@@ -2882,6 +2890,22 @@ export function AdminModule({ onNavigateModule }: AdminModuleProps) {
             </section>
           </div>
         </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 7: INTEGRAÇÕES (CRM COMERCIAL & PABX CLOUD)                       */}
+      {/* ===================================================================== */}
+      {section === 'integrations' && (
+        <IntegrationsHubPanel
+          onFeedback={(msg) => {
+            setErrorMsg('');
+            setFeedbackMsg(msg);
+          }}
+          onError={(msg) => {
+            setFeedbackMsg('');
+            setErrorMsg(msg);
+          }}
+        />
       )}
 
       <ClientOnboardingModal

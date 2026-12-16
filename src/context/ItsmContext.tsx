@@ -36,6 +36,7 @@ import type {
   DatacenterRack,
   EmailAlertLog,
   EmailAlertRule,
+  ExternalIntegrationConnector,
   FeedPost,
   FeedPostType,
   GovernanceAuditEntry,
@@ -485,6 +486,52 @@ interface ItsmContextValue {
     results?: ReachabilityProbeResult[];
     incidentsCreated?: string[];
     error?: string;
+  }>;
+  createExternalIntegration: (
+    input: Omit<
+      ExternalIntegrationConnector,
+      | 'id'
+      | 'code'
+      | 'lastTestAt'
+      | 'lastTestStatus'
+      | 'lastTestMessage'
+      | 'lastEventAt'
+      | 'eventsProcessedCount'
+      | 'updatedAt'
+      | 'updatedByName'
+    >
+  ) => ExternalIntegrationConnector;
+  updateExternalIntegration: (
+    connectorId: string,
+    patch: Partial<ExternalIntegrationConnector>
+  ) => void;
+  deleteExternalIntegration: (connectorId: string) => void;
+  fetchIntegrationSecretStatus: () => Promise<Record<string, boolean>>;
+  testExternalIntegration: (connectorId: string) => Promise<{
+    ok: boolean;
+    status?: 'ok' | 'warning' | 'error';
+    message: string;
+    latencyMs?: number;
+    secretConfigured?: boolean;
+  }>;
+  triggerIntegrationWebhookSimulation: (
+    connector: ExternalIntegrationConnector,
+    payload: {
+      eventType: string;
+      callerNumber?: string;
+      callerEmail?: string;
+      contactName?: string;
+      extension?: string;
+      clientId?: string;
+      title?: string;
+      summary?: string;
+      durationSeconds?: number;
+      recordingRef?: string;
+    }
+  ) => Promise<{
+    ok: boolean;
+    message: string;
+    createdTicketCode?: string | null;
   }>;
 }
 
@@ -3731,6 +3778,224 @@ export function ItsmProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const createExternalIntegration: ItsmContextValue['createExternalIntegration'] = (
+    input
+  ) => {
+    const nowIso = new Date().toISOString();
+    const prefix =
+      input.category === 'pabx'
+        ? 'INT-PABX'
+        : input.category === 'crm'
+          ? 'INT-CRM'
+          : 'INT-API';
+    const nextIdx = (stateRef.current.externalIntegrations?.length ?? 0) + 1;
+    const enforcedClientId =
+      activeUser.role === 'master'
+        ? input.clientId ?? null
+        : input.clientId ?? activeUser.clientId ?? null;
+
+    const connector: ExternalIntegrationConnector = {
+      ...input,
+      id: `int-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      code: `${prefix}-${String(nextIdx).padStart(2, '0')}`,
+      clientId: enforcedClientId,
+      lastTestAt: null,
+      lastTestStatus: null,
+      lastTestMessage: null,
+      lastEventAt: null,
+      eventsProcessedCount: 0,
+      updatedAt: nowIso,
+      updatedByName: activeUser.name,
+    };
+
+    setState((prev) => ({
+      ...prev,
+      externalIntegrations: [connector, ...(prev.externalIntegrations ?? [])],
+    }));
+
+    return connector;
+  };
+
+  const updateExternalIntegration = (
+    connectorId: string,
+    patch: Partial<ExternalIntegrationConnector>
+  ) => {
+    const nowIso = new Date().toISOString();
+    setState((prev) => ({
+      ...prev,
+      externalIntegrations: (prev.externalIntegrations ?? []).map((item) => {
+        if (item.id !== connectorId) return item;
+        if (activeUser.role !== 'master' && !item.clientId) return item;
+        const nextEnabled =
+          patch.enabled !== undefined ? patch.enabled : item.enabled;
+        const nextStatus =
+          patch.status !== undefined
+            ? patch.status
+            : patch.enabled !== undefined
+              ? patch.enabled
+                ? item.lastTestStatus === 'ok' || item.eventsProcessedCount > 0
+                  ? 'connected'
+                  : 'ready'
+                : 'paused'
+              : item.status;
+        return {
+          ...item,
+          ...patch,
+          enabled: nextEnabled,
+          status: nextStatus,
+          updatedAt: nowIso,
+          updatedByName: activeUser.name,
+        };
+      }),
+    }));
+  };
+
+  const deleteExternalIntegration = (connectorId: string) => {
+    setState((prev) => ({
+      ...prev,
+      externalIntegrations: (prev.externalIntegrations ?? []).filter((item) => {
+        if (item.id !== connectorId) return true;
+        if (activeUser.role !== 'master' && !item.clientId) return true;
+        return false;
+      }),
+    }));
+  };
+
+  const fetchIntegrationSecretStatus = useCallback(async (): Promise<
+    Record<string, boolean>
+  > => {
+    try {
+      const resp = await authFetch('/api/integrations/secret-status');
+      if (!resp.ok) return {};
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        configuredByEnvKey?: Record<string, boolean>;
+      };
+      return data.configuredByEnvKey ?? {};
+    } catch {
+      return {};
+    }
+  }, []);
+
+  const testExternalIntegration = async (
+    connectorId: string
+  ): Promise<{
+    ok: boolean;
+    status?: 'ok' | 'warning' | 'error';
+    message: string;
+    latencyMs?: number;
+    secretConfigured?: boolean;
+  }> => {
+    try {
+      const resp = await authFetch(
+        `/api/integrations/${encodeURIComponent(connectorId)}/test`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }
+      );
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        error?: string;
+        status?: 'ok' | 'warning' | 'error';
+        message?: string;
+        latencyMs?: number;
+        secretConfigured?: boolean;
+        state?: ItsmWorkspaceState;
+      };
+      if (!resp.ok) {
+        return {
+          ok: false,
+          status: 'error',
+          message: data.error || 'Falha ao testar conector no servidor.',
+        };
+      }
+      if (data.state) {
+        skipNextServerSaveRef.current = true;
+        setState(data.state);
+      }
+      return {
+        ok: Boolean(data.ok),
+        status: data.status,
+        message: data.message || 'Teste concluído.',
+        latencyMs: data.latencyMs,
+        secretConfigured: data.secretConfigured,
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 'error',
+        message: 'Erro de comunicação ao testar conector.',
+      };
+    }
+  };
+
+  const triggerIntegrationWebhookSimulation = async (
+    connector: ExternalIntegrationConnector,
+    payload: {
+      eventType: string;
+      callerNumber?: string;
+      callerEmail?: string;
+      contactName?: string;
+      extension?: string;
+      clientId?: string;
+      title?: string;
+      summary?: string;
+      durationSeconds?: number;
+      recordingRef?: string;
+    }
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    createdTicketCode?: string | null;
+  }> => {
+    try {
+      const resp = await authFetch(
+        `/api/integrations/webhook/${encodeURIComponent(connector.providerSlug)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...payload,
+            connectorId: connector.id,
+          }),
+        }
+      );
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        error?: string;
+        createdTicketCode?: string | null;
+        logEntry?: { summary?: string };
+        state?: ItsmWorkspaceState;
+      };
+      if (!resp.ok || !data.ok) {
+        return {
+          ok: false,
+          message: data.error || 'Falha ao simular evento de webhook.',
+        };
+      }
+      if (data.state) {
+        skipNextServerSaveRef.current = true;
+        setState(data.state);
+      }
+      return {
+        ok: true,
+        createdTicketCode: data.createdTicketCode ?? null,
+        message:
+          data.logEntry?.summary ||
+          (data.createdTicketCode
+            ? `Evento processado -> Ticket ${data.createdTicketCode} aberto.`
+            : 'Evento processado no servidor.'),
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Erro de rede ao enviar evento ao endpoint de integração.',
+      };
+    }
+  };
+
   return (
     <ItsmContext.Provider
       value={{
@@ -3838,6 +4103,12 @@ export function ItsmProvider({ children }: { children: React.ReactNode }) {
         uploadEvidenceFileToServer,
         runAssetReachabilityProbe,
         runBatchReachabilityProbe,
+        createExternalIntegration,
+        updateExternalIntegration,
+        deleteExternalIntegration,
+        fetchIntegrationSecretStatus,
+        testExternalIntegration,
+        triggerIntegrationWebhookSimulation,
       }}
     >
       {children}

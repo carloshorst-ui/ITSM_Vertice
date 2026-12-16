@@ -235,6 +235,13 @@ function hydrateWithDefaults(raw: Partial<ItsmWorkspaceState>): ItsmWorkspaceSta
     chatOpsConnectors: Array.isArray(raw.chatOpsConnectors)
       ? raw.chatOpsConnectors
       : seed.chatOpsConnectors,
+    externalIntegrations:
+      Array.isArray(raw.externalIntegrations) && raw.externalIntegrations.length > 0
+        ? raw.externalIntegrations
+        : seed.externalIntegrations,
+    integrationLogs: Array.isArray(raw.integrationLogs)
+      ? raw.integrationLogs
+      : seed.integrationLogs,
     supportTierModels:
       Array.isArray(raw.supportTierModels) && raw.supportTierModels.length > 0
         ? raw.supportTierModels

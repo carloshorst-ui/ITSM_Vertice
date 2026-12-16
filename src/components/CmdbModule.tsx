@@ -52,6 +52,8 @@ import {
 } from '../utils/itil';
 import { AssetEngineeringWorkbench } from './cmdb/AssetEngineeringWorkbench';
 import { Datacenter360Scene } from './cmdb/Datacenter360Scene';
+import { DependencyTopologyMap } from './cmdb/DependencyTopologyMap';
+import { HardwareVisualThumbnail } from './cmdb/hardwareVisuals';
 import { RackElevationView } from './cmdb/RackElevationView';
 
 interface CmdbModuleProps {
@@ -223,7 +225,7 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
     ? state.assets.find((a) => a.id === workbenchAssetId) ?? null
     : null;
 
-  // Cálculo recursivo de impacto downstream
+  // Cálculo recursivo de impacto downstream (dependências + uplinks físicos)
   const impactedAssetIds = useMemo(() => {
     if (!selectedAsset) return new Set<string>();
     const impacted = new Set<string>();
@@ -231,10 +233,10 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
     while (queue.length > 0) {
       const current = queue.shift()!;
       state.assets.forEach((candidate) => {
-        if (
-          candidate.dependsOnIds.includes(current) &&
-          !impacted.has(candidate.id)
-        ) {
+        const dependsOnCurrent =
+          candidate.dependsOnIds.includes(current) ||
+          candidate.uplinkAssetId === current;
+        if (dependsOnCurrent && !impacted.has(candidate.id)) {
           impacted.add(candidate.id);
           queue.push(candidate.id);
         }
@@ -688,114 +690,6 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
     }
   };
 
-  // Posicionamento em camadas no grafo de topologia (sem sobreposição para qualquer cliente)
-  const topologyNodes = useMemo(() => {
-    const preferredOrder = [
-      'ast-erp',
-      'ast-crm',
-      'ast-idp',
-      'ast-db-prod',
-      'ast-srv-erp',
-      'ast-k8s',
-      'ast-vp-srv-pep',
-      'ast-vp-srv-pacs',
-      'ast-vp-srv-hl7',
-      'ast-srv-hv01',
-      'ast-srv-hv02',
-      'ast-vp-sto-nas',
-      'ast-sto-tier2',
-      'ast-sto-nvme',
-      'ast-sw-san',
-      'ast-vp-sw-tor',
-      'ast-sw-tor-b',
-      'ast-sw-core',
-      'ast-vp-fw',
-      'ast-fw-core',
-      'ast-fw-ha',
-    ];
-
-    if (effectiveClientFilter !== 'all') {
-      const layerRank: Record<AssetType, number> = {
-        monitor: 0,
-        desktop: 1,
-        notebook: 1,
-        tablet: 1,
-        printer: 1,
-        workstation: 1,
-        software: 2,
-        cloud: 2,
-        access_point: 2,
-        database: 3,
-        server: 3,
-        storage: 4,
-        switch: 5,
-        network: 5,
-        firewall: 5,
-      };
-      const sorted = [...scopedAssets]
-        .sort((a, b) => {
-          const la = layerRank[a.type] ?? 2;
-          const lb = layerRank[b.type] ?? 2;
-          if (la !== lb) return la - lb;
-          const ia = preferredOrder.indexOf(a.id);
-          const ib = preferredOrder.indexOf(b.id);
-          return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-        })
-        .slice(0, 21);
-
-      const cols = 3;
-      return sorted.map((asset, idx) => ({
-        asset,
-        pos: {
-          x: 40 + (idx % cols) * 220,
-          y: 28 + Math.floor(idx / cols) * 102,
-        },
-      }));
-    }
-
-    const coords: Record<string, { x: number; y: number }> = {
-      'ast-erp': { x: 40, y: 24 },
-      'ast-crm': { x: 260, y: 24 },
-      'ast-idp': { x: 480, y: 24 },
-      'ast-db-prod': { x: 40, y: 126 },
-      'ast-srv-erp': { x: 260, y: 126 },
-      'ast-k8s': { x: 480, y: 126 },
-      'ast-srv-hv01': { x: 40, y: 228 },
-      'ast-ap-bl-01': { x: 260, y: 228 },
-      'ast-sto-nvme': { x: 480, y: 228 },
-      'ast-sw-san': { x: 40, y: 330 },
-      'ast-sw-tor-b': { x: 260, y: 330 },
-      'ast-sw-core': { x: 480, y: 330 },
-      'ast-fw-core': { x: 150, y: 432 },
-      'ast-fw-ha': { x: 380, y: 432 },
-      'ast-nb-084': { x: 40, y: 534 },
-      'ast-dt-bl-01': { x: 260, y: 534 },
-      'ast-prt-bl-01': { x: 480, y: 534 },
-    };
-
-    const sorted = [...scopedAssets]
-      .filter((a) => Boolean(coords[a.id]) || a.criticality === 'tier1')
-      .sort((a, b) => {
-        const ia = preferredOrder.indexOf(a.id);
-        const ib = preferredOrder.indexOf(b.id);
-        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-      })
-      .slice(0, 18);
-
-    let extraIdx = 0;
-    return sorted.map((asset) => {
-      if (coords[asset.id]) {
-        return { asset, pos: coords[asset.id] };
-      }
-      const fallback = {
-        x: 40 + (extraIdx % 3) * 220,
-        y: 636 + Math.floor(extraIdx / 3) * 102,
-      };
-      extraIdx += 1;
-      return { asset, pos: fallback };
-    });
-  }, [scopedAssets, effectiveClientFilter]);
-
   const renderSelectedInspector = () => {
     if (!selectedAsset) {
       return (
@@ -811,23 +705,33 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
     const policiesCount = selectedAsset.accessPolicies?.length ?? 0;
 
     return (
-      <div className="luminous-card luminous-cyan p-5 space-y-4">
+      <div className="luminous-card luminous-emerald p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs font-mono text-cyan-600 dark:text-cyan-400">
-              {renderAssetIcon(selectedAsset.type)}
-              <span className="truncate">
-                {selectedAsset.tag} · {ASSET_TYPE_LABELS[selectedAsset.type]}
-              </span>
+          <div className="flex items-start gap-3 min-w-0">
+            <HardwareVisualThumbnail
+              type={selectedAsset.type}
+              title={selectedAsset.hardwareModel ?? selectedAsset.name}
+              size="lg"
+              impactState={
+                selectedAsset.status === 'incident' ? 'incident' : 'selected'
+              }
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-mono text-emerald-700 dark:text-[#34D399]">
+                {renderAssetIcon(selectedAsset.type)}
+                <span className="truncate">
+                  {selectedAsset.tag} · {ASSET_TYPE_LABELS[selectedAsset.type]}
+                </span>
+              </div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1 truncate">
+                {selectedAsset.name}
+              </h3>
+              {selectedAsset.hardwareModel && (
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                  {selectedAsset.hardwareModel}
+                </p>
+              )}
             </div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1">
-              {selectedAsset.name}
-            </h3>
-            {selectedAsset.hardwareModel && (
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {selectedAsset.hardwareModel}
-              </p>
-            )}
           </div>
 
           <select
@@ -838,7 +742,7 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
                 status: e.target.value as AssetStatus,
               })
             }
-            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 shrink-0"
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-[#10B981] focus:outline-none dark:border-[#18262C] dark:bg-[#080E11] dark:text-slate-100 shrink-0"
           >
             {(Object.keys(ASSET_STATUS_LABELS) as AssetStatus[]).map((st) => (
               <option key={st} value={st}>
@@ -852,7 +756,7 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
         <button
           type="button"
           onClick={() => setWorkbenchAssetId(selectedAsset.id)}
-          className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:brightness-110 transition-all"
+          className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#10B981] hover:bg-[#059669] px-4 py-2.5 text-xs font-bold text-white shadow-sm transition-colors"
         >
           <SlidersHorizontal className="w-4 h-4" />
           Abrir Engenharia: SO, Apps, Rede & Políticas
@@ -1145,7 +1049,7 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
       {/* Barra de Navegação, Filtro de Cliente & Ações de Rack/Hardware */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-white dark:bg-[#07142c] border border-slate-200 dark:border-slate-800 shadow-xs">
+          <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-white dark:bg-[#0B1216] border border-slate-200 dark:border-[#18262C] shadow-xs">
             {(
               [
                 { id: 'datacenter360', label: 'Sala 360° Datacenter', icon: Box },
@@ -1165,7 +1069,7 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
                   onClick={() => setViewMode(tab.id)}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
                     active
-                      ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-sm'
+                      ? 'bg-[#10B981] text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                   }`}
                 >
@@ -1176,8 +1080,8 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
             })}
           </div>
 
-          <div className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#07142c] px-2.5 py-1.5">
-            <Building2 className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+          <div className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-[#18262C] bg-white dark:bg-[#0B1216] px-2.5 py-1.5">
+            <Building2 className="w-3.5 h-3.5 text-[#34D399] shrink-0" />
             <select
               aria-label="Filtrar racks e hardware por cliente"
               value={clientScopeFilter}
@@ -1204,7 +1108,7 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
             className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
               simulateOutage
                 ? 'border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300'
-                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#07142c] dark:text-slate-200'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#18262C] dark:bg-[#0B1216] dark:text-slate-200'
             }`}
           >
             <AlertTriangle className="w-3.5 h-3.5" />
@@ -1569,149 +1473,22 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
 
       {/* MODO 3: Topologia & Raio de Impacto */}
       {viewMode === 'topology' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <div className="lg:col-span-7 luminous-card luminous-slate p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-              <div>
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Mapa de Dependências e Impacto em Cascata
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Selecione servidor, switch, firewall, Access Point, endpoint ou impressora para rastrear impacto downstream
-                </p>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 overflow-x-auto">
-              <svg
-                viewBox={`0 0 700 ${Math.max(540, Math.max(...topologyNodes.map((n) => n.pos.y + 84), 540))}`}
-                className="w-full min-w-[540px] h-auto select-none"
-                role="img"
-                aria-label="Grafo de dependências de ativos CMDB"
-              >
-                <defs>
-                  <marker
-                    id="arrow-dep"
-                    viewBox="0 0 10 10"
-                    refX="9"
-                    refY="5"
-                    markerWidth="6"
-                    markerHeight="6"
-                    orient="auto-start-reverse"
-                  >
-                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
-                  </marker>
-                  <marker
-                    id="arrow-impact"
-                    viewBox="0 0 10 10"
-                    refX="9"
-                    refY="5"
-                    markerWidth="6"
-                    markerHeight="6"
-                    orient="auto-start-reverse"
-                  >
-                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
-                  </marker>
-                </defs>
-
-                {topologyNodes.map(({ asset, pos }) =>
-                  asset.dependsOnIds.map((depId) => {
-                    const target = topologyNodes.find(
-                      (n) => n.asset.id === depId
-                    );
-                    if (!target) return null;
-                    const isImpactedEdge =
-                      simulateOutage &&
-                      (impactedAssetIds.has(asset.id) ||
-                        asset.id === selectedAsset?.id) &&
-                      (depId === selectedAsset?.id || impactedAssetIds.has(depId));
-
-                    return (
-                      <line
-                        key={`${asset.id}-${depId}`}
-                        x1={pos.x + 88}
-                        y1={pos.y + 46}
-                        x2={target.pos.x + 88}
-                        y2={target.pos.y}
-                        className={
-                          isImpactedEdge
-                            ? 'stroke-red-600 dark:stroke-red-400'
-                            : 'stroke-slate-300 dark:stroke-slate-700'
-                        }
-                        strokeWidth={isImpactedEdge ? 2.2 : 1.4}
-                        strokeDasharray={isImpactedEdge ? '5 3' : undefined}
-                        markerEnd={
-                          isImpactedEdge
-                            ? 'url(#arrow-impact)'
-                            : 'url(#arrow-dep)'
-                        }
-                      />
-                    );
-                  })
-                )}
-
-                {topologyNodes.map(({ asset, pos }) => {
-                  const isSelected = selectedAsset?.id === asset.id;
-                  const isImpacted =
-                    simulateOutage && impactedAssetIds.has(asset.id);
-                  const hasIncident = asset.status === 'incident';
-
-                  return (
-                    <g
-                      key={asset.id}
-                      transform={`translate(${pos.x}, ${pos.y})`}
-                      onClick={() => setSelectedAssetId(asset.id)}
-                      className="cursor-pointer"
-                    >
-                      <rect
-                        width="176"
-                        height="52"
-                        rx="9"
-                        className={
-                          isSelected
-                            ? 'fill-sky-50 dark:fill-sky-950/80 stroke-cyan-500 dark:stroke-cyan-400'
-                            : isImpacted
-                              ? 'fill-red-50 dark:fill-red-950/75 stroke-red-500 dark:stroke-red-400'
-                              : hasIncident
-                                ? 'fill-white dark:fill-slate-900 stroke-red-500 dark:stroke-red-500'
-                                : 'fill-white dark:fill-slate-900 stroke-slate-300 dark:stroke-slate-700'
-                        }
-                        strokeWidth={isSelected || isImpacted ? 2 : 1}
-                      />
-                      <text
-                        x="12"
-                        y="20"
-                        fontSize="10"
-                        fontFamily="JetBrains Mono, monospace"
-                        className={
-                          isImpacted || hasIncident
-                            ? 'fill-red-600 dark:fill-red-400'
-                            : 'fill-cyan-700 dark:fill-cyan-400'
-                        }
-                        fontWeight="700"
-                      >
-                        {asset.tag} · {asset.rackId || asset.criticality.toUpperCase()}
-                      </text>
-                      <text
-                        x="12"
-                        y="37"
-                        fontSize="11.5"
-                        fontFamily="Plus Jakarta Sans, sans-serif"
-                        className="fill-slate-900 dark:fill-slate-100"
-                        fontWeight="600"
-                      >
-                        {asset.name.length > 22
-                          ? `${asset.name.slice(0, 21)}…`
-                          : asset.name}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
-            </div>
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+          <div className="xl:col-span-8">
+            <DependencyTopologyMap
+              assets={scopedAssets}
+              allAssets={state.assets}
+              racks={scopedRacks}
+              tickets={state.tickets}
+              selectedAsset={selectedAsset}
+              simulateOutage={simulateOutage}
+              onToggleSimulateOutage={() => setSimulateOutage((v) => !v)}
+              onSelectAsset={(id) => setSelectedAssetId(id)}
+              onOpenWorkbench={(id) => setWorkbenchAssetId(id)}
+            />
           </div>
 
-          <div className="lg:col-span-5">{renderSelectedInspector()}</div>
+          <div className="xl:col-span-4">{renderSelectedInspector()}</div>
         </div>
       )}
 
@@ -2436,7 +2213,7 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#07142c] shadow-2xl overflow-hidden">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white dark:border-[#18262C] dark:bg-[#0B1216] shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4">
               <h3 className="text-base font-bold text-slate-900 dark:text-white">
                 Novo Gabinete / Rack de Datacenter por Cliente
@@ -2583,7 +2360,7 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
                 </button>
                 <button
                   type="submit"
-                  className="rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 px-4 py-2 text-xs font-semibold text-white hover:brightness-110"
+                  className="rounded-lg bg-[#10B981] hover:bg-[#059669] px-4 py-2 text-xs font-semibold text-white transition-colors"
                 >
                   Criar Rack na Sala 360°
                 </button>
@@ -2600,7 +2377,7 @@ export function CmdbModule({ globalSearch, onSelectTicket }: CmdbModuleProps) {
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#07142c] shadow-2xl overflow-hidden max-h-[92vh] overflow-y-auto">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white dark:border-[#18262C] dark:bg-[#0B1216] shadow-2xl overflow-hidden max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4">
               <h3 className="text-base font-bold text-slate-900 dark:text-white">
                 {isRackMountableAssetType(assetType)
